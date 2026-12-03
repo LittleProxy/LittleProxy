@@ -749,7 +749,9 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     // Drop any pairing state: responses can no longer arrive on a disconnected channel, and a
     // stale ID must never pair with a later request's response when this connection object is
     // reused for a new connection to the same host.
-    initialRequestId = null;
+    // initialRequestId is deliberately NOT cleared here: on the retry paths the old channel's
+    // close can be processed after connectAndWrite() has stored the ID for the retried request.
+    // It is consumed in connectionSucceeded() and reset by every connectAndWrite().
     currentResponseId = null;
     pendingRequestIds.clear();
     recordServerDisconnected();
