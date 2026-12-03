@@ -902,12 +902,6 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     this.currentClientConnectionForRequest = clientConnection;
   }
 
-  /**
-   * Associates the given request identifier with the request about to be forwarded to the server.
-   * The identifier is consumed when the corresponding response is read from the server.
-   *
-   * @param requestId the per-request identifier
-   */
   void setRemoteAddress(InetSocketAddress remoteAddress) {
     this.remoteAddress = remoteAddress;
   }
@@ -948,11 +942,6 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     }
   }
 
-  /**
-   * Configures the connection to the upstream server and begins the {@link ConnectionFlow}.
-   *
-   * @param initialRequest the current HTTP request being handled
-   */
   /**
    * Configures the connection to the upstream server and begins the {@link ConnectionFlow},
    * remembering the initial request and its identifier for the deferred write.
@@ -2027,7 +2016,11 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
           FullFlowContext flowContext =
               getClientConnection().flowContextForServerConnection(ProxyToServerConnection.this);
           for (ActivityTracker tracker : proxyServer.getActivityTrackers()) {
-            tracker.responseReceivedFromServer(flowContext, httpResponse, requestId);
+            try {
+              tracker.responseReceivedFromServer(flowContext, httpResponse, requestId);
+            } catch (Exception e) {
+              LOG.error("Unable to responseReceivedFromServer", e);
+            }
           }
         }
       };

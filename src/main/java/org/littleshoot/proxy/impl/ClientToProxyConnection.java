@@ -48,6 +48,8 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -164,8 +166,13 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    * ordering between the write and concurrent client-channel activity can mispair the IDs: the
    * response written monitor looks the ID up by the very object it observes. Entries are removed
    * when the response is written and the whole map is cleared on disconnect.
+   *
+   * <p>Must be an {@link IdentityHashMap}: Netty's {@code HttpResponse} implementations define
+   * {@code equals}/{@code hashCode} over headers and content, which is costly, makes two equal
+   * responses collide on one key, and loses the entry if the headers change before the write.
    */
-  private final Map<HttpResponse, String> responseRequestIds = new ConcurrentHashMap<>();
+  private final Map<HttpResponse, String> responseRequestIds =
+      Collections.synchronizedMap(new IdentityHashMap<>());
 
   private final ClientDetails clientDetails = new ClientDetails();
 
@@ -1783,7 +1790,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
             try {
               tracker.responseSentToClient(flowContext, httpResponse, requestId);
             } catch (Exception e) {
-              LOG.error("Unable to write response", e);
+              LOG.error("Unable to responseSentToClient", e);
             }
           }
         }

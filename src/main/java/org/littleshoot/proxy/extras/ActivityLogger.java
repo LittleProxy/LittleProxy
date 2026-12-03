@@ -6,8 +6,10 @@ import java.net.InetSocketAddress;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.littleshoot.proxy.ActivityTrackerAdapter;
 import org.littleshoot.proxy.FlowContext;
@@ -45,6 +47,13 @@ public class ActivityLogger extends ActivityTrackerAdapter {
    */
   private final Map<String, TimedRequest> requestMap = new ConcurrentHashMap<>();
 
+  /**
+   * Identifiers of the pending requests of each flow, so a disconnect drops only that flow's
+   * entries instead of scanning every pending request of the proxy. The sets are only mutated
+   * inside {@link ConcurrentHashMap#compute}-style calls, which lock the entry.
+   */
+  private final Map<FlowContext, Set<String>> requestIdsByFlow = new ConcurrentHashMap<>();
+
   public ActivityLogger(LogFormat logFormat) {
     this.logFormat = logFormat;
   }
@@ -57,18 +66,33 @@ public class ActivityLogger extends ActivityTrackerAdapter {
     }
     requestMap.put(
         requestId, new TimedRequest(httpRequest, System.currentTimeMillis(), flowContext));
+    requestIdsByFlow.compute(
+        flowContext,
+        (flow, ids) -> {
+          Set<String> result = ids == null ? new HashSet<>() : ids;
+          result.add(requestId);
+          return result;
+        });
   }
 
   @Override
   public void responseSentToClient(
       FlowContext flowContext, HttpResponse httpResponse, String requestId) {
-    if (requestId == null) {
+    if (requestId == null || isInterim(httpResponse)) {
+      // An interim 1xx response (e.g. 100 Continue) does not complete the request: keep it
+      // pending so the final response is the one that gets logged.
       return;
     }
     TimedRequest timedRequest = requestMap.remove(requestId);
     if (timedRequest == null) {
       return;
     }
+    requestIdsByFlow.computeIfPresent(
+        timedRequest.flowContext,
+        (flow, ids) -> {
+          ids.remove(requestId);
+          return ids.isEmpty() ? null : ids;
+        });
 
     String logMessage = formatLogEntry(flowContext, timedRequest, httpResponse);
     if (logMessage != null) {
@@ -97,7 +121,15 @@ public class ActivityLogger extends ActivityTrackerAdapter {
 
   /** Drops every pending request that belongs to the given flow. */
   private void removeRequestsFor(FlowContext flowContext) {
-    requestMap.values().removeIf(timedRequest -> timedRequest.flowContext.equals(flowContext));
+    Set<String> ids = requestIdsByFlow.remove(flowContext);
+    if (ids != null) {
+      ids.forEach(requestMap::remove);
+    }
+  }
+
+  private static boolean isInterim(HttpResponse response) {
+    int code = response.status().code();
+    return code >= 100 && code < 200 && code != 101;
   }
 
   private String formatLogEntry(

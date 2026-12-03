@@ -1,5 +1,6 @@
 package org.littleshoot.proxy.extras;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -164,6 +165,38 @@ class ActivityLoggerTest {
     assertTrue(
         tracker.lastLogMessage.matches(
             ".*\\d+ \\d+ 127\\.0\\.0\\.1 TCP_MISS/200 100 GET /test - DIRECT/- -.*"));
+  }
+
+  @Test
+  void interimResponseDoesNotCompleteRequest() {
+    TestableActivityLogger tracker = new TestableActivityLogger(LogFormat.CLF);
+    setupMocks();
+    HttpResponse continueResponse =
+        new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.CONTINUE);
+
+    tracker.requestReceivedFromClient(flowContext, request, "request-1");
+    tracker.responseSentToClient(flowContext, continueResponse, "request-1");
+    assertThat(tracker.lastLogMessage).isNull();
+
+    tracker.responseSentToClient(flowContext, response, "request-1");
+    assertThat(tracker.lastLogMessage).contains("\"GET /test HTTP/1.1\" 200 100");
+  }
+
+  @Test
+  void disconnectDropsOnlyPendingRequestsOfThatFlow() {
+    TestableActivityLogger tracker = new TestableActivityLogger(LogFormat.CLF);
+    setupMocks();
+    FlowContext otherFlowContext = mock();
+
+    tracker.requestReceivedFromClient(flowContext, request, "request-1");
+    tracker.requestReceivedFromClient(otherFlowContext, request, "request-2");
+    tracker.clientDisconnected(otherFlowContext, null);
+
+    tracker.responseSentToClient(otherFlowContext, response, "request-2");
+    assertThat(tracker.lastLogMessage).isNull();
+
+    tracker.responseSentToClient(flowContext, response, "request-1");
+    assertThat(tracker.lastLogMessage).contains("\"GET /test HTTP/1.1\" 200 100");
   }
 
   private static class TestableActivityLogger extends ActivityLogger {
