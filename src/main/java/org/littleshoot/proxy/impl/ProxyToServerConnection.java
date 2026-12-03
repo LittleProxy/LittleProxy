@@ -1,6 +1,7 @@
 package org.littleshoot.proxy.impl;
 
 import static java.util.Locale.ROOT;
+import static java.util.Objects.requireNonNull;
 import static org.littleshoot.proxy.impl.ConnectionState.AWAITING_CHUNK;
 import static org.littleshoot.proxy.impl.ConnectionState.AWAITING_CONNECT_OK;
 import static org.littleshoot.proxy.impl.ConnectionState.AWAITING_INITIAL;
@@ -21,6 +22,8 @@ import io.netty.channel.ChannelHandler.Sharable;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelPipeline;
+import io.netty.channel.ChannelPromise;
+import io.netty.channel.ConnectTimeoutException;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.haproxy.HAProxyCommand;
 import io.netty.handler.codec.haproxy.HAProxyMessage;
@@ -73,10 +76,12 @@ import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLProtocolException;
@@ -91,6 +96,7 @@ import org.littleshoot.proxy.ChainedProxyType;
 import org.littleshoot.proxy.FlowContext;
 import org.littleshoot.proxy.FullFlowContext;
 import org.littleshoot.proxy.HttpFilters;
+import org.littleshoot.proxy.HttpFiltersAdapter;
 import org.littleshoot.proxy.MitmManager;
 import org.littleshoot.proxy.TransportProtocol;
 import org.littleshoot.proxy.UnknownTransportProtocolException;
@@ -157,10 +163,49 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
   /**
    * While we're in the process of connecting, it's possible that we'll receive a new message to
-   * write. This lock helps us synchronize and wait for the connection to be established before
-   * writing the next message.
+   * write. Rather than blocking the calling (Netty event loop) thread until the connection is
+   * established (see issue #827), such messages are queued here and flushed once the connection
+   * flow completes. If the connection ultimately fails, the queued messages are released.
    */
   private final Object connectLock = new Object();
+
+  /** Messages received while the connection was still being established, in arrival order. */
+  private final Queue<PendingWrite> pendingWrites = new ConcurrentLinkedQueue<>();
+
+  /** A message deferred until the connection is established, together with its result promise. */
+  private static final class PendingWrite {
+    private final Object message;
+    private final ChannelPromise promise;
+
+    /**
+     * The client connection that queued this message. Captured at enqueue time because for a pooled
+     * connection {@code currentClientConnectionForRequest} can change before the message is
+     * flushed.
+     */
+    @Nullable private final ClientToProxyConnection clientConnection;
+
+    /**
+     * The filters active when this message was queued. Captured so that a pipelined request which
+     * arrives later cannot make this message's callbacks run against the wrong filters.
+     */
+    private final HttpFilters filters;
+
+    /** The identifier of the request this message belongs to, if it is a request. */
+    @Nullable private final String requestId;
+
+    PendingWrite(
+        Object message,
+        ChannelPromise promise,
+        @Nullable ClientToProxyConnection clientConnection,
+        HttpFilters filters,
+        @Nullable String requestId) {
+      this.message = message;
+      this.promise = promise;
+      this.clientConnection = clientConnection;
+      this.filters = filters;
+      this.requestId = requestId;
+    }
+  }
 
   /**
    * This is the initial request received prior to connecting. We keep track of it so that we can
@@ -168,11 +213,86 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    */
   @Nullable private volatile HttpRequest initialRequest;
 
+  /** The filters active when {@link #initialRequest} was received. */
+  @Nullable private volatile HttpFilters initialRequestFilters;
+
+  /**
+   * The identifier of {@link #initialRequest}, captured together with {@link
+   * #initialRequestFilters} and, like them, kept across connection retries.
+   */
+  @Nullable private volatile String initialRequestId;
+
+  /**
+   * Seeds the initial request. Package-private so tests can exercise {@link
+   * #connectionSucceeded(ClientToProxyConnection, boolean)} without driving a real connection flow.
+   */
+  void setInitialRequest(@Nullable HttpRequest initialRequest) {
+    this.initialRequest = initialRequest;
+  }
+
+  /**
+   * Seeds the filters captured for the initial request. Package-private so tests can drive a {@link
+   * #connectionFailed(Throwable)} retry without a full request round-trip.
+   */
+  void setInitialRequestFilters(@Nullable HttpFilters filters) {
+    this.initialRequestFilters = filters;
+  }
+
+  /**
+   * Seeds the connection flow. Package-private so tests can exercise {@link #disconnected()}
+   * without driving a real {@code Bootstrap} connect.
+   */
+  void setConnectionFlow(@Nullable ConnectionFlow connectionFlow) {
+    this.connectionFlow = connectionFlow;
+  }
+
   /**
    * Keeps track of HttpRequests that have been issued so that we can associate them with responses
    * that we get back
    */
   @Nullable private volatile HttpRequest currentHttpRequest;
+
+  /**
+   * {@link #writeHttp} sets {@link #currentHttpRequest} on the client-to-proxy event loop, while
+   * responses complete on this connection's event loop, so clearing it must not overwrite a request
+   * written in the meantime (#858).
+   */
+  private static final AtomicReferenceFieldUpdater<ProxyToServerConnection, HttpRequest>
+      CURRENT_HTTP_REQUEST =
+          AtomicReferenceFieldUpdater.newUpdater(
+              ProxyToServerConnection.class, HttpRequest.class, "currentHttpRequest");
+
+  /**
+   * The request the response being read answers, and its filters. Unlike {@link
+   * #currentHttpRequest} and {@link #currentFilters}, the next request can't replace them while the
+   * response is being read (#858). Cleared once the response completes, so that a connection does
+   * not keep its last request and filters reachable while it sits idle in the pool.
+   */
+  @Nullable private volatile HttpRequest answeredRequest;
+
+  private volatile HttpFilters answeredFilters;
+
+  /** The identifier of {@link #answeredRequest}, or null when no tracker is registered. */
+  @Nullable private volatile String answeredRequestId;
+
+  /**
+   * Requests written to a non-pooled connection whose responses haven't started yet, oldest first,
+   * each with the filters that were current when it was written. A client can pipeline its next
+   * request before the previous response arrives, so neither {@link #currentHttpRequest} nor {@link
+   * #currentFilters} reliably names the request a response answers (#863). Pooled connections keep
+   * the same queue in the {@link ServerConnectionPool}.
+   *
+   * <p>Only requests that get an ordinary response are queued: the messages that set up the
+   * connection (such as the CONNECT to a chained proxy) are written with {@link #writeToChannel}
+   * and answered within the {@link ConnectionFlow}.
+   */
+  private final Queue<PendingRequest> unansweredRequests = new ConcurrentLinkedQueue<>();
+
+  /**
+   * True while reading the chunks of a 1xx interim response, which doesn't answer the request: the
+   * final response follows it.
+   */
+  private boolean readingInterimResponse;
 
   /**
    * While we're doing a chunked transfer, this keeps track of the initial HttpResponse object for
@@ -185,31 +305,6 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    * before writing a request and cleared after the response is complete.
    */
   @Nullable private volatile ClientToProxyConnection currentClientConnectionForRequest;
-
-  /**
-   * FIFO of request identifiers for requests written to the server that have not yet received their
-   * final response. Populated when the request is written (see {@link #writeHttp}) and consumed by
-   * the response read monitor only for final responses (interim 1xx responses other than 101 do not
-   * complete a request). Cleared when the connection disconnects so a stale ID can never pair with
-   * a later request's response after a reconnect.
-   */
-  private final Queue<String> pendingRequestIds = new ConcurrentLinkedQueue<>();
-
-  /**
-   * The request identifier passed along with the initial request when the current connection flow
-   * was initiated. The initial request's write is deferred until the flow completes ({@link
-   * #connectionSucceeded}); storing the ID here keeps that delayed write paired with its own
-   * request even if other requests are written on this connection in the meantime.
-   */
-  @Nullable private volatile String initialRequestId;
-
-  /**
-   * The request identifier paired with the response most recently read from the server, resolved
-   * from {@link #pendingRequestIds}. Passed to the client so {@link
-   * org.littleshoot.proxy.ActivityTracker#responseSentToClient} can report the ID of the request
-   * that produced this response rather than the latest request on the client channel.
-   */
-  @Nullable private volatile String currentResponseId;
 
   /** Limits bandwidth when throttling is enabled. */
   private final GlobalTrafficShapingHandler trafficHandler;
@@ -227,6 +322,9 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    * available for subsequent HTTP requests via pool.getOrCreateConnection().
    */
   private volatile boolean releaseToPoolOnConnectComplete;
+
+  /** See {@link #isMitmEncrypted()}. */
+  private volatile boolean mitmEncrypted;
 
   /** Create a new ProxyToServerConnection. */
   @Nullable
@@ -276,6 +374,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     this.availableChainedProxies = availableChainedProxies;
     this.trafficHandler = globalTrafficShapingHandler;
     this.currentFilters = initialFilters;
+    this.answeredFilters = initialFilters;
 
     // Report connection status to HttpFilters
     currentFilters.proxyToServerConnectionQueued();
@@ -341,6 +440,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     this.availableChainedProxies = availableChainedProxies;
     this.trafficHandler = globalTrafficShapingHandler;
     this.currentFilters = initialFilters;
+    this.answeredFilters = initialFilters;
 
     // Report connection status to HttpFilters
     currentFilters.proxyToServerConnectionQueued();
@@ -354,6 +454,11 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
         || is(ConnectionState.AWAITING_CONNECT_OK)
         || is(ConnectionState.AWAITING_INITIAL)
         || is(ConnectionState.NEGOTIATING_CONNECT);
+  }
+
+  /** The request whose response this connection reads next, or null if there is none. */
+  @Nullable HttpRequest currentHttpRequest() {
+    return currentHttpRequest;
   }
 
   /**
@@ -426,6 +531,15 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
         if (filteredHttpObject == null) {
           LOG.debug("Filter returned null, forcing disconnect");
           become(DISCONNECT_REQUESTED);
+          // Terminate the attempt explicitly. DISCONNECT_REQUESTED is not a connecting state, so a
+          // later disconnected() will not settle the flow, and nothing else would ever release the
+          // writes queued while connecting (nor the read-gate holds they took).
+          ConnectionFlow flow = connectionFlow;
+          if (flow != null) {
+            flow.fail(new IOException("Filter rejected the upstream response while connecting"));
+          } else {
+            failPendingWrites(new IOException("Filter rejected the upstream response"));
+          }
           return;
         }
 
@@ -443,8 +557,6 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
         connectionFlow.read(msg);
       }
     } else {
-      // Check if we need to perform TLS detection in MITM mode
-      checkAndPerformTlsDetection(msg);
       super.read(msg);
     }
   }
@@ -479,31 +591,78 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       httpResponse = substituteResponse;
     }
 
+    // A 1xx interim response is followed by the final response to the same request, so it doesn't
+    // complete the request.
+    boolean interim = isInterimResponse(httpResponse);
+
     // For pooled connections, look up the pending request to get the correct client connection
     // This supports HTTP pipelining where multiple requests are sent and responses come back in
-    // order
+    // order. An interim response only peeks: the request stays queued for its final response, but
+    // the interim response must still go through that request's filters, not a later one's.
     if (connectionPool != null && channel != null) {
-      PendingRequest pendingRequest = connectionPool.removePendingRequest(channel);
+      PendingRequest pendingRequest =
+          interim
+              ? connectionPool.peekPendingRequest(channel)
+              : connectionPool.removePendingRequest(channel);
       if (pendingRequest != null) {
         this.currentClientConnectionForRequest = pendingRequest.getClientConnection();
         this.currentHttpRequest = pendingRequest.getRequest();
         this.currentFilters = pendingRequest.getFilters();
       }
+      answeredRequest = currentHttpRequest;
+      answeredFilters = currentFilters;
+      answeredRequestId = pendingRequest != null ? pendingRequest.getRequestId() : null;
+    } else {
+      // Not currentHttpRequest/currentFilters: a pipelined request may already have replaced them.
+      PendingRequest answered = interim ? unansweredRequests.peek() : unansweredRequests.poll();
+      if (answered != null) {
+        answeredRequest = answered.getRequest();
+        answeredFilters = answered.getFilters();
+        answeredRequestId = answered.getRequestId();
+      } else {
+        answeredRequest = currentHttpRequest;
+        answeredFilters = currentFilters;
+        answeredRequestId = null;
+      }
     }
 
-    currentFilters.serverToProxyResponseReceiving();
+    if (!interim) {
+      answeredFilters.serverToProxyResponseReceiving();
+    }
 
     rememberCurrentResponse(httpResponse);
     respondWith(httpResponse);
 
     if (ProxyUtils.isChunked(httpResponse)) {
+      readingInterimResponse = interim;
       return AWAITING_CHUNK;
     } else {
-      currentFilters.serverToProxyResponseReceived();
-      markResponseComplete();
+      if (!interim) {
+        answeredFilters.serverToProxyResponseReceived();
+        markResponseComplete();
+      }
 
       return AWAITING_INITIAL;
     }
+  }
+
+  /** The identifier of the oldest request on this connection still waiting for its response. */
+  @Nullable
+  private String oldestPendingRequestId() {
+    PendingRequest oldest =
+        connectionPool != null && channel != null
+            ? connectionPool.peekPendingRequest(channel)
+            : unansweredRequests.peek();
+    return oldest != null ? oldest.getRequestId() : null;
+  }
+
+  /**
+   * A 1xx response other than {@code 101 Switching Protocols}, which is the final response to its
+   * request.
+   */
+  private static boolean isInterimResponse(HttpResponse response) {
+    int code = response.status().code();
+    return code >= 100 && code < 200 && code != HttpResponseStatus.SWITCHING_PROTOCOLS.code();
   }
 
   @Override
@@ -536,14 +695,19 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
     @Override
     protected boolean isContentAlwaysEmpty(HttpMessage httpMessage) {
-      // The current HTTP Request can be null when this proxy is
+      // Runs while the response's headers are decoded, before readHTTPInitial takes its request
+      // off the queue, so the oldest unanswered request is the one this response answers.
+      PendingRequest oldestUnanswered = unansweredRequests.peek();
+      HttpRequest answering =
+          oldestUnanswered != null ? oldestUnanswered.getRequest() : currentHttpRequest;
+      // The request can be null when this proxy is
       // negotiating a CONNECT request with a chained proxy
       // while it is running as a MITM. Since the response to a
       // CONNECT request does not have any content, we return true.
-      if (currentHttpRequest == null) {
+      if (answering == null) {
         return true;
       } else {
-        return ProxyUtils.isHEAD(currentHttpRequest) || super.isContentAlwaysEmpty(httpMessage);
+        return ProxyUtils.isHEAD(answering) || super.isContentAlwaysEmpty(httpMessage);
       }
     }
   }
@@ -553,29 +717,34 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    **************************************************************************/
 
   /**
-   * Like {@link #write(Object)} and also sets the current filters to the given value.
-   *
-   * @param requestId the identifier of the request being written, used to pair the server's
-   *     response with this request; may be null when no request identifier is available
+   * Like {@link #write(Object)} and also sets the current filters to the given value. A request is
+   * paired with {@code filters} themselves, not with {@link #currentFilters}: the connection flow
+   * can switch that field to another request's filters before this write reaches {@link
+   * #connectLock} (#863).
    */
-  ChannelFuture write(Object msg, HttpFilters filters, @Nullable String requestId) {
+  void write(Object msg, HttpFilters filters) {
+    write(msg, filters, null);
+  }
+
+  /**
+   * Like {@link #write(Object, HttpFilters)}, also pairing a request with its identifier so that
+   * {@link org.littleshoot.proxy.ActivityTracker}s get it with the response.
+   *
+   * @param requestId the identifier of the request being written, or null when no tracker is
+   *     registered or the message is not a request
+   */
+  void write(Object msg, HttpFilters filters, @Nullable String requestId) {
     currentFilters = filters;
-    return write(msg, requestId);
+    writeWithFilters(msg, filters, requestId);
   }
 
   @Override
   ChannelFuture write(Object msg) {
-    return write(msg, null);
+    return writeWithFilters(msg, currentFilters, null);
   }
 
-  /**
-   * Writes the message to the server, carrying the request identifier alongside the write so the
-   * response can be paired with its originating request (supports HTTP pipelining).
-   *
-   * @param requestId the identifier of the request being written, or null when the message is not
-   *     an initial request (e.g. content chunks)
-   */
-  ChannelFuture write(Object msg, @Nullable String requestId) {
+  private ChannelFuture writeWithFilters(
+      Object msg, HttpFilters filters, @Nullable String requestId) {
     LOG.debug("Requested write of {}", msg);
 
     if (msg instanceof ReferenceCounted) {
@@ -591,21 +760,35 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
     if ((is(DISCONNECTED) || needsReuseFlow) && msg instanceof HttpRequest) {
       LOG.debug("Currently disconnected, connect and then write the message");
-      connectAndWrite((HttpRequest) msg, requestId);
+      // Remember the filters for this request; connectAndWrite() must not re-capture them, because
+      // on a chained-proxy/SSL retry it is called again with the same initial request while a
+      // pipelined request may already have switched currentFilters.
+      this.initialRequestFilters = filters;
+      this.initialRequestId = requestId;
+      connectAndWrite((HttpRequest) msg);
       return getClientConnection().channel.newSucceededFuture();
     } else {
-      if (isConnecting()) {
-        synchronized (connectLock) {
-          if (isConnecting()) {
-            LOG.debug(
-                "Attempted to write while still in the process of connecting, waiting for connection.");
-            getClientConnection().stopReading();
-            try {
-              connectLock.wait(30000);
-            } catch (InterruptedException ie) {
-              LOG.warn("Interrupted while waiting for connect monitor");
-            }
-          }
+      // Always take connectLock. connectionSucceeded() holds it for its whole body (become
+      // AWAITING_INITIAL, resume reading, write the initial request, flush queued writes), so a
+      // chunk read as soon as reading resumes cannot overtake the initial request or the queued
+      // writes. The lock is uncontended once the connection is established.
+      synchronized (connectLock) {
+        if (isConnecting()) {
+          LOG.debug(
+              "Attempted to write while still in the process of connecting, deferring until connected.");
+          // Do not block the calling event-loop thread waiting for the connection to be
+          // established (issue #827). Queue the message and complete its promise when the
+          // connection flow succeeds (flushPendingWrites) or fails (failPendingWrites).
+          ClientToProxyConnection client = getClientConnection();
+          // Stop reading from the client that queued this message and take one read-gate hold on
+          // it, released exactly once when the message is flushed, dropped or failed. The client
+          // that queues a message is not necessarily the client that started the connection flow:
+          // a pooled connection can be borrowed while it is still connecting, and then both
+          // clients must get their reads back.
+          client.deferredWriteQueued();
+          ChannelPromise promise = client.channel.newPromise();
+          pendingWrites.add(new PendingWrite(msg, promise, client, filters, requestId));
+          return promise;
         }
       }
 
@@ -627,66 +810,173 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       }
 
       LOG.debug("Using existing connection to: {}", remoteAddress);
-      return doWrite(msg, requestId);
+      return doWrite(msg, filters, requestId);
     }
   }
 
-  @Override
-  ChannelFuture doWrite(Object msg) {
-    return doWrite(msg, null);
-  }
-
   /**
-   * Writes the message, carrying the request identifier into {@link #writeHttp} on the same call
-   * stack so it cannot be confused with another request's identifier.
+   * Writes any messages that arrived while the connection was still being established. Called once
+   * the {@link ConnectionFlow} has completed successfully.
+   *
+   * <p>Must be called while holding {@link #connectLock}: {@link ConnectionFlow#succeed()} does so,
+   * and that lock is what keeps the initial request and the queued messages ahead of a concurrent
+   * {@link #write(Object)} on an already-established connection. {@link
+   * #connectionSucceeded(ClientToProxyConnection, boolean)} also takes the lock itself so direct
+   * callers are covered.
+   *
+   * <p>A message whose originating client has since disconnected is dropped rather than sent
+   * upstream. Shared-pool connections are not tracked in the client's {@code
+   * serverConnectionsByHostAndPort}, so without this check a pooled connection that completes its
+   * connection flow after the client is gone would flush that client's queued data.
+   *
+   * <p>Each queued message holds one read gate on its originating client (see {@link
+   * ClientToProxyConnection#deferredWriteQueued()}); this releases them once the queue is written.
    */
-  ChannelFuture doWrite(Object msg, @Nullable String requestId) {
-    LOG.debug("Writing: {}", msg);
-
-    try {
-      if (msg instanceof HttpObject) {
-        return writeHttp((HttpObject) msg, requestId);
+  void flushPendingWrites() {
+    assert Thread.holdsLock(connectLock)
+        : "flushPendingWrites must be called while holding connectLock to preserve ordering";
+    List<ClientToProxyConnection> readGatesToRelease = new ArrayList<>();
+    PendingWrite pending;
+    while ((pending = pendingWrites.poll()) != null) {
+      final PendingWrite queued = pending;
+      ClientToProxyConnection targetClient = queued.clientConnection;
+      if (targetClient == null || targetClient.getCurrentState().isDisconnectingOrDisconnected()) {
+        releasePendingWrite(queued);
+        queued.promise.tryFailure(
+            new Exception("Client disconnected before pending message could be written"));
       } else {
-        return writeRaw((ByteBuf) msg);
+        try {
+          // Restore the per-request state captured at enqueue time so this write and its callbacks
+          // run against the originating client and filters, not whatever request came last.
+          currentFilters = queued.filters;
+          setCurrentClientConnectionForRequest(queued.clientConnection);
+          doWrite(queued.message, queued.filters, queued.requestId)
+              .addListener(
+                  future -> {
+                    if (future.isSuccess()) {
+                      queued.promise.trySuccess(null);
+                    } else {
+                      queued.promise.tryFailure(future.cause());
+                    }
+                  });
+        } catch (Throwable t) {
+          // doWrite threw before taking ownership of the message; release the reference retained
+          // by write() so the buffer does not leak.
+          releasePendingWrite(queued);
+          queued.promise.tryFailure(t);
+        }
       }
-    } finally {
-      LOG.debug("Wrote: {}", msg);
+      if (targetClient != null) {
+        readGatesToRelease.add(targetClient);
+      }
     }
-  }
-
-  @Override
-  protected ChannelFuture writeHttp(HttpObject httpObject) {
-    return writeHttp(httpObject, null);
+    // Release the holds only once the whole queue has been written: resuming reading can deliver
+    // more of the request, and those messages must not overtake the ones still queued above.
+    for (ClientToProxyConnection client : readGatesToRelease) {
+      client.deferredWriteFinished();
+    }
   }
 
   /**
-   * Writes HttpObjects to the connection, pairing the request identifier with the written request
-   * so the response read monitor can correlate them in FIFO order.
+   * Fails and releases only the writes queued by the given client, leaving other clients' queued
+   * writes untouched. Used when a client disconnects while its write is still queued on a shared
+   * pooled connection, which is not tracked in the client's {@code serverConnectionsByHostAndPort}.
    */
-  protected ChannelFuture writeHttp(HttpObject httpObject, @Nullable String requestId) {
-    if (chainedProxy != null) {
-      chainedProxy.filterRequest(httpObject);
-    }
-    if (httpObject instanceof HttpRequest) {
-      if (requestId != null) {
-        pendingRequestIds.add(requestId);
+  void failPendingWritesFor(ClientToProxyConnection client) {
+    synchronized (connectLock) {
+      Iterator<PendingWrite> queued = pendingWrites.iterator();
+      while (queued.hasNext()) {
+        PendingWrite pending = queued.next();
+        if (pending.clientConnection == client) {
+          queued.remove();
+          releasePendingWrite(pending);
+          pending.promise.tryFailure(
+              new Exception("Client disconnected before pending message could be written"));
+          releaseReadGate(pending.clientConnection);
+        }
       }
+    }
+  }
+
+  /** Releases the reference retained by {@link #write(Object)} for a queued message. */
+  private static void releasePendingWrite(PendingWrite pending) {
+    if (pending.message instanceof ReferenceCounted) {
+      ((ReferenceCounted) pending.message).release();
+    }
+  }
+
+  /** Releases one read-gate hold taken by {@link ClientToProxyConnection#deferredWriteQueued()}. */
+  private static void releaseReadGate(@Nullable ClientToProxyConnection client) {
+    if (client != null) {
+      client.deferredWriteFinished();
+    }
+  }
+
+  /**
+   * Releases and fails any messages queued while the connection was being established. Called when
+   * the connection has failed permanently, so that retained buffers are not leaked.
+   *
+   * <p>This is a plain drain: it deliberately does not change the connection state. Firing a {@code
+   * become(DISCONNECTED)} here would notify filters of a failed connection even when the client
+   * merely dropped, and (with a shared MITM pool) would hand the pool a connection marked
+   * DISCONNECTED whose channel and {@link ConnectionFlow} are still live. No state change is needed
+   * because only the client's event loop and the connection flow write to this connection, and both
+   * are serialized with this drain by {@link #connectLock}.
+   */
+  void failPendingWrites(@Nullable Throwable cause) {
+    Throwable failure =
+        cause != null
+            ? cause
+            : new Exception("Connection failed before pending message could be written");
+    synchronized (connectLock) {
+      PendingWrite pending;
+      while ((pending = pendingWrites.poll()) != null) {
+        releasePendingWrite(pending);
+        pending.promise.tryFailure(failure);
+        releaseReadGate(pending.clientConnection);
+      }
+    }
+  }
+
+  /**
+   * Writes a message of the request that {@code filters} belong to. A request is first recorded as
+   * waiting for its response, paired with {@code filters}, so that it is recorded before its
+   * response can arrive.
+   */
+  ChannelFuture doWrite(Object msg, HttpFilters filters) {
+    return doWrite(msg, filters, null);
+  }
+
+  /** Like {@link #doWrite(Object, HttpFilters)}, pairing a request with its identifier. */
+  ChannelFuture doWrite(Object msg, HttpFilters filters, @Nullable String requestId) {
+    if (msg instanceof HttpRequest) {
+      HttpRequest request = (HttpRequest) msg;
       if (connectionPool == null) {
         // Remember that we issued this HttpRequest for later
-        currentHttpRequest = (HttpRequest) httpObject;
+        currentHttpRequest = request;
+        unansweredRequests.add(
+            new PendingRequest(getClientConnection(), request, filters, requestId));
       }
 
       // For pooled connections, register pending request to support HTTP pipelining
       if (connectionPool != null && channel != null) {
         ClientToProxyConnection clientConn = getClientConnection();
         if (clientConn != null) {
-          connectionPool.registerPendingRequest(
-              channel, clientConn, (HttpRequest) httpObject, currentFilters);
-          if (currentHttpRequest == null) {
-            currentHttpRequest = (HttpRequest) httpObject;
-          }
+          connectionPool.registerPendingRequest(channel, clientConn, request, filters, requestId);
+          // Only when no response is in progress: markResponseComplete clears the field with a
+          // compare-and-set and then looks for this pending request again, so a request registered
+          // while the previous response completes is never lost (#858).
+          CURRENT_HTTP_REQUEST.compareAndSet(this, null, request);
         }
       }
+    }
+    return doWrite(msg);
+  }
+
+  @Override
+  protected ChannelFuture writeHttp(HttpObject httpObject) {
+    if (chainedProxy != null) {
+      chainedProxy.filterRequest(httpObject);
     }
     return super.writeHttp(httpObject);
   }
@@ -715,8 +1005,12 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
         currentFilters.proxyToServerConnectionFailed();
       }
     } else if (getCurrentState() == AWAITING_CHUNK && newState != AWAITING_CHUNK) {
-      currentFilters.serverToProxyResponseReceived();
-      markResponseComplete();
+      if (readingInterimResponse) {
+        readingInterimResponse = false;
+      } else {
+        answeredFilters.serverToProxyResponseReceived();
+        markResponseComplete();
+      }
     }
 
     super.become(newState);
@@ -738,6 +1032,21 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
   @Override
   protected void timedOut() {
+    if (isConnecting() && connectionFlow != null) {
+      // The server (e.g. a chained proxy that never answers CONNECT) stalled in the middle of the
+      // connection flow. Fail the flow instead of just closing the channel: that resumes reading
+      // from the client, tries the next chained proxy (or a direct connection), and otherwise
+      // responds 502 to the client. Merely disconnecting would leave the client channel with
+      // auto-read disabled forever, so its close would never be noticed (CLOSE_WAIT leak, #6).
+      recordConnectionTimedOut();
+      connectionFlow.fail(
+          new ConnectTimeoutException(
+              "Idle timeout while connecting to "
+                  + remoteAddress
+                  + " in state "
+                  + getCurrentState()));
+      return;
+    }
     super.timedOut();
     recordConnectionTimedOut();
     getClientConnection().timedOut(this);
@@ -745,15 +1054,19 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
   @Override
   protected void disconnected() {
+    // Capture this before super.disconnected() moves us to DISCONNECTED.
+    boolean wasConnecting = isConnecting();
+    // A request was written to the server but its response never completed: the server closed the
+    // connection without answering (e.g. a chained proxy rejecting our TLS 1.3 client certificate
+    // only after the handshake had already completed on our side), or in the middle of the
+    // response. Capture who is waiting for that response before super.disconnected() clears it.
+    boolean responseIncomplete = !wasConnecting && currentHttpRequest != null;
+    boolean responseStarted = is(AWAITING_CHUNK);
+    ClientToProxyConnection waitingClient = getClientConnection();
+    // None of the requests still waiting will be answered on this channel; a non-pooled connection
+    // can reconnect and must not pair the next channel's responses with them.
+    unansweredRequests.clear();
     super.disconnected();
-    // Drop any pairing state: responses can no longer arrive on a disconnected channel, and a
-    // stale ID must never pair with a later request's response when this connection object is
-    // reused for a new connection to the same host.
-    // initialRequestId is deliberately NOT cleared here: on the retry paths the old channel's
-    // close can be processed after connectAndWrite() has stored the ID for the retried request.
-    // It is consumed in connectionSucceeded() and reset by every connectAndWrite().
-    currentResponseId = null;
-    pendingRequestIds.clear();
     recordServerDisconnected();
     if (chainedProxy != null) {
       // Let the ChainedProxy know that we disconnected
@@ -770,14 +1083,48 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
         connectionPool.drainPendingRequests(channel);
       }
     }
+    if (responseIncomplete && waitingClient != null) {
+      // Before serverDisconnected(): for MITM it closes the client, and the 502 must go out first.
+      waitingClient.serverClosedBeforeResponseCompleted(this, responseStarted);
+    }
+    // While connecting, the connection flow reports the failure to the client below (retry or
+    // 502), and serverConnectionSucceeded() never ran, so there is no connected server to count
+    // down. Notifying here would disconnect a client that is already MITMing before the flow can
+    // do either (#866).
     ClientToProxyConnection clientConn = getClientConnection();
-    if (clientConn != null) {
+    if (clientConn != null && !wasConnecting) {
       clientConn.serverDisconnected(this);
+    }
+    if (wasConnecting) {
+      // The flow never completed. Let it decide what happens next instead of draining here: a retry
+      // (the next chained proxy, a direct connection, or a second attempt without SNI or TLS) must
+      // keep the writes queued while connecting, otherwise the retried request is truncated. If the
+      // flow gives up, connectionFailedUnrecoverably() drains them for us.
+      //
+      // This path is reachable even when the flow itself closed the channel: ConnectionFlow.fail()
+      // closes first and only runs resetConnectionForRetry() (which removes this handler) from the
+      // close listener, so a channelInactive delivered before that removal arrives here with the
+      // flow still pending. ConnectionFlow.fail() is idempotent, so reporting the close is safe
+      // when the flow has already reported a failure of its own.
+      //
+      // Run this after this connection's own teardown above: a retry installs a new channel and
+      // context, and the rest of this method must not observe them.
+      ConnectionFlow flow = connectionFlow;
+      if (flow != null) {
+        flow.fail(new IOException("Upstream connection closed before it was established"));
+      } else {
+        // No flow was ever started, so nothing will flush or fail these writes.
+        failPendingWrites(new Exception("Upstream connection closed before it was established"));
+      }
     }
   }
 
   @Override
   protected void exceptionCaught(Throwable cause) {
+    // Bind this notification to the attempt that was current when it arrived. A chained-proxy or
+    // SSL retry can run synchronously from fail() and install a replacement ConnectionFlow; the
+    // finally block must not settle or report against that replacement.
+    ConnectionFlow attempt = connectionFlow;
     try {
       if (!is(DISCONNECTED)) {
         recordConnectionExceptionCaught(cause);
@@ -785,7 +1132,9 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       if (cause instanceof ProxyConnectException) {
         LOG.info(
             "A ProxyConnectException occurred on ProxyToServerConnection: " + cause.getMessage());
-        connectionFlow.fail(cause);
+        if (attempt != null) {
+          attempt.fail(cause);
+        }
       } else if (cause instanceof IOException) {
         // IOExceptions are expected errors, for example when a server drops the connection. rather
         // than flood
@@ -804,9 +1153,22 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       }
     } finally {
       if (!is(DISCONNECTED)) {
-        LOG.info("Disconnecting open connection to server");
-        disconnect();
-        getClientConnection().serverConnectionFailed(this, getCurrentState(), cause);
+        if (isConnecting() && attempt != null) {
+          // The flow owns reporting for a connecting attempt: it claims the attempt's single
+          // settlement and notifies the client that started the flow, which is not necessarily the
+          // current client when a pooled connection was borrowed during setup. A second
+          // notification for the same attempt (the socket read and the SslHandler can both report
+          // the same close, and the in-flight step's own future can fail too) is ignored, so the
+          // client's read gate is released once and a retry is not aborted by a stale report.
+          attempt.fail(cause);
+        } else {
+          // Capture the state before disconnecting: serverConnectionFailed reports it as the state
+          // before the failure, and disconnecting moves us to DISCONNECTED.
+          ConnectionState lastStateBeforeFailure = getCurrentState();
+          LOG.info("Disconnecting open connection to server");
+          disconnect();
+          getClientConnection().serverConnectionFailed(this, lastStateBeforeFailure, cause);
+        }
       }
     }
     // This can happen if we couldn't make the initial connection due
@@ -888,12 +1250,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     }
 
     targetClientConnection.respond(
-        this,
-        currentFilters,
-        currentHttpRequest,
-        currentHttpResponse,
-        httpObject,
-        currentResponseId);
+        this, answeredFilters, answeredRequest, currentHttpResponse, httpObject, answeredRequestId);
   }
 
   /**
@@ -911,55 +1268,75 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   void releaseToPool() {
     this.currentClientConnectionForRequest = null;
     this.currentHttpResponse = null;
-    this.initialRequestId = null;
-    this.currentResponseId = null;
-    this.pendingRequestIds.clear();
+    this.answeredRequest = null;
+    this.answeredFilters = HttpFiltersAdapter.NOOP_FILTER;
+    this.answeredRequestId = null;
     if (connectionPool != null) {
       this.currentHttpRequest = null;
       connectionPool.releaseConnection(this);
     }
   }
 
-  private void markResponseComplete() {
+  void markResponseComplete() {
     this.currentClientConnectionForRequest = null;
     this.currentHttpResponse = null;
+    HttpRequest completed = answeredRequest;
+    answeredRequest = null;
+    answeredFilters = HttpFiltersAdapter.NOOP_FILTER;
+    answeredRequestId = null;
     if (connectionPool != null) {
-      if (channel != null) {
-        PendingRequest nextPending = connectionPool.removePendingRequest(channel);
-        if (nextPending != null) {
-          this.currentClientConnectionForRequest = nextPending.getClientConnection();
-          this.currentHttpRequest = nextPending.getRequest();
-          this.currentFilters = nextPending.getFilters();
-          return;
-        }
+      // Only peek: readHTTPInitial takes the next pending request off the queue when its response
+      // arrives. Taking it here as well would pair each later response with the request after it.
+      if (switchToNextPendingRequest()) {
+        return;
       }
-      this.currentHttpRequest = null;
+      // The client can register its next request on its own event loop at any time. Clear the
+      // request only if it is still the one just answered, then look for a pending request again,
+      // so that one registered in between is neither left without a current request nor handed
+      // to the pool along with this connection (#858).
+      CURRENT_HTTP_REQUEST.compareAndSet(this, completed, null);
+      if (switchToNextPendingRequest()) {
+        return;
+      }
       // MITM pooled connections stay attached to the client session and are not released
       // to pool after individual HTTP responses. They are released when the client disconnects.
       if (!mitmPooled) {
         connectionPool.releaseConnection(this);
       }
     } else {
-      this.currentHttpRequest = null;
+      CURRENT_HTTP_REQUEST.compareAndSet(this, completed, null);
     }
   }
 
   /**
-   * Configures the connection to the upstream server and begins the {@link ConnectionFlow},
-   * remembering the initial request and its identifier for the deferred write.
+   * Makes the oldest request still waiting for its response on this connection the current one, if
+   * there is one.
+   */
+  private boolean switchToNextPendingRequest() {
+    if (channel == null) {
+      return false;
+    }
+    PendingRequest nextPending = connectionPool.peekPendingRequest(channel);
+    if (nextPending == null) {
+      return false;
+    }
+    this.currentClientConnectionForRequest = nextPending.getClientConnection();
+    this.currentHttpRequest = nextPending.getRequest();
+    this.currentFilters = nextPending.getFilters();
+    return true;
+  }
+
+  /**
+   * Configures the connection to the upstream server and begins the {@link ConnectionFlow}.
    *
    * @param initialRequest the current HTTP request being handled
-   * @param requestId the identifier of the initial request, paired with it when it is written after
-   *     the connection flow completes
    */
-  private void connectAndWrite(HttpRequest initialRequest, @Nullable String requestId) {
+  private void connectAndWrite(HttpRequest initialRequest) {
     LOG.debug("Starting new connection to: {}", remoteAddress);
 
-    // Remember the request ID alongside the initial request: the write only happens once the
-    // connection flow completes, and the ID must stay paired with this request.
-    this.initialRequestId = requestId;
-
-    // Remember our initial request so that we can write it after connecting
+    // Remember our initial request so that we can write it after connecting. Its filters were
+    // captured when the request was first written (see write()); a retry calls this method again
+    // with the same request and must not re-capture them.
     this.initialRequest = initialRequest;
     initializeConnectionFlow();
     connectionFlow.start();
@@ -968,9 +1345,10 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   /**
    * This method initializes our {@link ConnectionFlow} based on however this connection has been
    * configured. If the {@link #disableSni} value is true, this method will not pass peer
-   * information to the MitmManager when handling CONNECTs.
+   * information to the MitmManager when handling CONNECTs. Package-private so tests can check the
+   * flow without connecting.
    */
-  private void initializeConnectionFlow() {
+  void initializeConnectionFlow() {
     boolean isReused = channel != null && channel.isActive();
 
     if (isReused) {
@@ -979,6 +1357,8 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     } else {
       connectionFlow =
           new ConnectionFlow(getClientConnection(), this, connectLock).then(ConnectChannel);
+      // A retry (e.g. without SSL) decides again below.
+      mitmEncrypted = false;
     }
 
     boolean sendProxyProtocol = proxyServer.isSendProxyProtocol();
@@ -1055,27 +1435,10 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       }
 
       if (isMitmEnabled) {
-        // When MITM is enabled and when chained proxy is set up, remoteAddress
-        // will be the chained proxy's address. So we use serverHostAndPoint
-        // which is the end server's address.
-        HostAndPort parsedHostAndPort = HostAndPort.fromString(serverHostAndPort);
-
         // Check if we should skip SSL (e.g., after a retry for non-SSL server)
         if (!disableSslForNonTls && !isReused) {
-          // SNI may be disabled for this request due to a previous failed attempt to connect to the
-          // server
-          // with SNI enabled.
-          if (disableSni) {
-            connectionFlow.then(
-                serverConnection.EncryptChannel(proxyServer.getMitmManager().serverSslEngine()));
-          } else {
-            connectionFlow.then(
-                serverConnection.EncryptChannel(
-                    proxyServer
-                        .getMitmManager()
-                        .serverSslEngine(
-                            parsedHostAndPort.getHost(), parsedHostAndPort.getPort())));
-          }
+          connectionFlow.then(serverConnection.EncryptChannel(newMitmServerSslEngine()));
+          mitmEncrypted = true;
         }
 
         if (!disableSslForNonTls) {
@@ -1083,8 +1446,8 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
               .then(getClientConnection().RespondCONNECTSuccessful)
               .then(serverConnection.MitmEncryptClientChannel);
         } else {
-          // For non-SSL servers, just respond CONNECT successful.
-          // ClientToProxyConnection will call encryptForMitm() if client sends TLS.
+          // For non-SSL servers, just respond CONNECT successful without MITM encryption.
+          // TODO: if the client then speaks TLS, nothing handles it and the HTTP decoder will fail.
           connectionFlow.then(getClientConnection().RespondCONNECTSuccessful);
         }
       } else {
@@ -1097,157 +1460,67 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
               .then(getClientConnection().StartTunneling);
         }
       }
-    }
-  }
-
-  /**
-   * A connection flow step that waits for the server's response to the CONNECT request. This is
-   * used in MITM mode when we don't want to add SSL to the server connection upfront - instead, we
-   * wait for the server's response and then inspect the first bytes from the client to detect TLS.
-   */
-  private final ConnectionFlowStep<HttpResponse> MitmWaitForServerConnectResponse =
-      new ConnectionFlowStep<>(this, ConnectionState.AWAITING_CONNECT_OK) {
-        @Override
-        boolean shouldSuppressInitialRequest() {
-          return true;
-        }
-
-        @Override
-        protected Future<?> execute() {
-          // This step just marks that we're waiting for the server's response
-          return channel.newSucceededFuture();
-        }
-
-        @Override
-        public void read(ConnectionFlow flow, Object msg) {
-          // Server responded to CONNECT - this step is complete
-          LOG.debug("Server responded to CONNECT in MITM mode: {}", msg);
-          flow.advance();
-        }
-      };
-
-  /**
-   * A connection flow step that waits for the first bytes from the client to determine if SSL/TLS
-   * is needed. This inspects the first byte to detect TLS handshake.
-   */
-  private final ConnectionFlowStep<HttpResponse> MitmDetectTlsAndEncrypt =
-      new ConnectionFlowStep<>(this, ConnectionState.NEGOTIATING_CONNECT) {
-        @Override
-        boolean shouldSuppressInitialRequest() {
-          return true;
-        }
-
-        @Override
-        protected Future<?> execute() {
-          // Don't complete yet - wait for first data from client in read()
-          return channel.newSucceededFuture();
-        }
-
-        @Override
-        public void read(ConnectionFlow flow, Object msg) {
-          // First data from client - inspect for TLS
-          if (msg instanceof ByteBuf) {
-            ByteBuf buf = (ByteBuf) msg;
-            if (buf.readableBytes() > 0) {
-              byte firstByte = buf.getByte(buf.readerIndex());
-              boolean isTlsHandshake = (firstByte & 0xFF) == 0x16;
-
-              LOG.debug(
-                  "Inspecting first byte from client: 0x{} - TLS handshake: {}",
-                  Integer.toHexString(firstByte & 0xFF),
-                  isTlsHandshake);
-
-              if (isTlsHandshake) {
-                // This is a TLS connection - encrypt both server and client connections
-                encryptForMitm();
-              }
-
-              tlsInspectionDone = true;
-              flow.advance();
-              return;
-            }
-          }
-          // If not a ByteBuf or no readable bytes, just advance
-          tlsInspectionDone = true;
-          flow.advance();
-        }
-      };
-
-  /** Flag to track whether we've inspected the first bytes for TLS detection in MITM mode. */
-  private volatile boolean tlsInspectionDone = false;
-
-  /**
-   * Checks if we need to perform TLS detection for MITM mode and does so if needed. This inspects
-   * the first bytes from the client to determine if SSL/TLS is needed.
-   */
-  private void checkAndPerformTlsDetection(Object msg) {
-    MitmManager mitmManager = proxyServer.getMitmManager();
-    boolean isMitmEnabled = currentFilters.proxyToServerAllowMitm() && mitmManager != null;
-
-    // Only do TLS detection once, and only when in MITM mode
-    if (isMitmEnabled && !tlsInspectionDone && msg instanceof ByteBuf) {
-      ByteBuf buf = (ByteBuf) msg;
-      if (buf.readableBytes() > 0) {
-        // Peek at the first byte to determine if this is a TLS handshake
-        // TLS handshake always starts with 0x16 (decimal 22)
-        byte firstByte = buf.getByte(buf.readerIndex());
-        boolean isTlsHandshake = (firstByte & 0xFF) == 0x16;
-
-        LOG.debug(
-            "Inspecting first byte from client: 0x{} - TLS handshake: {}",
-            Integer.toHexString(firstByte & 0xFF),
-            isTlsHandshake);
-
-        if (isTlsHandshake) {
-          // This is a TLS connection - encrypt both server and client connections
-          encryptForMitm();
-        }
-
-        tlsInspectionDone = true;
+    } else if (isForMitmdRequest()) {
+      // A request the client sent inside its MITM'd CONNECT, on a new connection: with per-request
+      // MITM pooling, when no idle connection to the CONNECT target is in the pool (#866). It must
+      // reach the server over TLS, like the requests on the connection the CONNECT set up.
+      if (chainedHttp) {
+        // Reaching the server over TLS through an HTTP proxy takes a CONNECT, which only the
+        // CONNECT flow sends. Fail instead of sending the request in cleartext.
+        connectionFlow.then(FailMitmdRequestThroughChainedHttpProxy);
+      } else {
+        connectionFlow.then(serverConnection.EncryptChannel(newMitmServerSslEngine()));
+        mitmEncrypted = true;
       }
     }
   }
 
-  /** Encrypts both server and client connections for MITM. */
-  private void encryptForMitm() {
-    HostAndPort parsedHostAndPort = HostAndPort.fromString(serverHostAndPort);
-    int port = parsedHostAndPort.getPort();
-
-    // Encrypt the server connection (for MITM)
-    Future<?> serverEncryptFuture;
-    if (disableSni) {
-      serverEncryptFuture = encrypt(proxyServer.getMitmManager().serverSslEngine(), true);
-    } else {
-      serverEncryptFuture =
-          encrypt(
-              proxyServer.getMitmManager().serverSslEngine(parsedHostAndPort.getHost(), port),
-              true);
-    }
-
-    // Encrypt the client connection for MITM, but wait for server encryption first
-    serverEncryptFuture.addListener(
-        future -> {
-          if (future.isSuccess()) {
-            ClientToProxyConnection targetClient = getClientConnection();
-            targetClient
-                .encrypt(
-                    proxyServer
-                        .getMitmManager()
-                        .clientSslEngineFor(initialRequest, sslEngine.getSession()),
-                    false)
-                .addListener(
-                    clientFuture -> {
-                      if (clientFuture.isSuccess()) {
-                        targetClient.setMitming(true);
-                      } else {
-                        LOG.warn("Failed to encrypt client connection for MITM");
-                      }
-                    });
-          } else {
-            LOG.warn("Failed to encrypt server connection for MITM");
-          }
-        });
+  /**
+   * Whether this connection carries requests that the client sent inside a MITM'd {@code CONNECT},
+   * rather than the {@code CONNECT} itself or plain HTTP requests.
+   */
+  private boolean isForMitmdRequest() {
+    HttpRequest request = initialRequest;
+    ClientToProxyConnection client = getClientConnection();
+    return request != null
+        && !ProxyUtils.isCONNECT(request)
+        && proxyServer.getMitmManager() != null
+        && client != null
+        && client.isMitming();
   }
+
+  /**
+   * Whether this connection was set up to talk TLS to the server as the MITM, so it can carry
+   * requests the client sent inside a MITM'd {@code CONNECT}.
+   */
+  boolean isMitmEncrypted() {
+    return mitmEncrypted;
+  }
+
+  private SSLEngine newMitmServerSslEngine() {
+    MitmManager mitmManager = requireNonNull(proxyServer.getMitmManager());
+    // SNI may be disabled for this request due to a previous failed attempt to connect to the
+    // server with SNI enabled.
+    if (disableSni) {
+      return mitmManager.serverSslEngine();
+    }
+    // When chaining, remoteAddress is the chained proxy's address, so use serverHostAndPort, which
+    // is the end server's address.
+    HostAndPort parsedHostAndPort = HostAndPort.fromString(serverHostAndPort);
+    return mitmManager.serverSslEngine(parsedHostAndPort.getHost(), parsedHostAndPort.getPort());
+  }
+
+  private final ConnectionFlowStep<HttpResponse> FailMitmdRequestThroughChainedHttpProxy =
+      new ConnectionFlowStep<>(this, CONNECTING) {
+        @Override
+        protected Future<?> execute() {
+          return channel.newFailedFuture(
+              new IOException(
+                  "Cannot open a new connection for a MITM'd request through an HTTP chained proxy"
+                      + " without a CONNECT: "
+                      + serverHostAndPort));
+        }
+      };
 
   SSLEngine newChainedProxySslEngine() {
     if (remoteAddress != null) {
@@ -1611,7 +1884,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
               .addListener(
                   future -> {
                     if (future.isSuccess()) {
-                      getClientConnection().setMitming(true);
+                      getClientConnection().startMitming(serverHostAndPort);
                     }
                   });
         }
@@ -1647,7 +1920,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
         // disable SNI, re-setup the connection, and restart the connection flow
         disableSni = true;
         resetConnectionForRetry();
-        connectAndWrite(initialRequest, initialRequestId);
+        connectAndWrite(initialRequest);
 
         return true;
       }
@@ -1666,7 +1939,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       // Set a flag to skip SSL in the next attempt
       disableSslForNonTls = true;
       resetConnectionForRetry();
-      connectAndWrite(initialRequest, initialRequestId);
+      connectAndWrite(initialRequest);
 
       return true;
     }
@@ -1691,7 +1964,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
       resetConnectionForRetry();
 
-      connectAndWrite(initialRequest, initialRequestId);
+      connectAndWrite(initialRequest);
       return true;
     }
 
@@ -1711,6 +1984,15 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   private void resetConnectionForRetry() throws UnknownHostException {
     // Clear cached flow context so that setupConnectionParameters() creates a fresh one
     clientConnection.clearFlowContextForServerConnection(this);
+
+    // A pipelined request can replace currentFilters while this connection is still being
+    // established (see write(Object, HttpFilters)); every callback of this retry belongs to the
+    // request being retried, so resolve and reconnect with the filters captured when it was
+    // written. The constructor has captured no request yet and keeps the filters it was built
+    // with.
+    if (initialRequestFilters != null) {
+      currentFilters = initialRequestFilters;
+    }
 
     // Remove ourselves as handler on the old context
     ctx.pipeline().remove(this);
@@ -1734,6 +2016,11 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
     // Don't retry if we've already tried without SSL
     if (disableSslForNonTls) {
+      return false;
+    }
+
+    // A request the client sent inside a MITM'd CONNECT must never go to the server in cleartext.
+    if (isForMitmdRequest()) {
       return false;
     }
 
@@ -1876,9 +2163,16 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    *
    * @param shouldForwardInitialRequest whether we should forward the initial HttpRequest to the
    *     server after the connection has been established.
+   * @param flowOwner the client that started this connection flow, i.e. the one whose reading
+   *     {@link ClientToProxyConnection#serverConnectionFlowStarted(ProxyToServerConnection)}
+   *     stopped and therefore the one that must be told the flow succeeded. This is not {@link
+   *     #getClientConnection()} when a pooled connection was borrowed by another client while it
+   *     was still connecting.
    */
-  void connectionSucceeded(boolean shouldForwardInitialRequest) {
-    become(AWAITING_INITIAL);
+  void connectionSucceeded(ClientToProxyConnection flowOwner, boolean shouldForwardInitialRequest) {
+    // Notify the ChainedProxy and the flow owner before taking connectLock: both are callbacks into
+    // code we do not control, and holding the lock across them would stall every client whose chunk
+    // is racing this connection's setup in write().
     if (chainedProxy != null) {
       // Notify the ChainedProxy that we successfully connected
       try {
@@ -1887,41 +2181,107 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
         LOG.error("Unable to record connectionSucceeded", e);
       }
     }
-    getClientConnection().serverConnectionSucceeded(this, shouldForwardInitialRequest);
+    // The flow owner only resumes reading here; a message it reads from now on is queued by write()
+    // and flushed below, still behind the initial request.
+    flowOwner.serverConnectionSucceeded(this, shouldForwardInitialRequest);
 
-    // The initial request's write is deferred until this point; carry the identifier that was
-    // passed along when the connection flow was initiated so the write stays paired with its
-    // own request even if other requests have since been written on this connection.
-    String requestId = initialRequestId;
-    initialRequestId = null;
+    // Hold connectLock only for the ordered write section. become(AWAITING_INITIAL) must be inside
+    // it: write() decides between queueing and writing directly by reading this state under the
+    // same
+    // lock, so a racing chunk either queues here or is written after the flush below.
+    synchronized (connectLock) {
+      try {
+        become(AWAITING_INITIAL);
+      } catch (Throwable t) {
+        // A filter's proxyToServerConnectionSucceeded() threw. become() never committed the state
+        // change, and the flow has already settled, so no connecting-state cleanup will run for
+        // this attempt: fail the queued writes here or they keep their buffers and their read-gate
+        // holds forever.
+        LOG.error(
+            "Unable to notify filters that the connection to the upstream server succeeded", t);
+        failAfterConnectionSucceeded(t);
+        return;
+      }
 
-    if (shouldForwardInitialRequest) {
-      LOG.debug("Writing initial request: {}", initialRequest);
-      write(initialRequest, requestId);
-    } else {
-      LOG.debug("Dropping initial request: {}", initialRequest);
+      if (shouldForwardInitialRequest) {
+        LOG.debug("Writing initial request: {}", initialRequest);
+        // A pipelined request may have overwritten currentFilters while we were connecting; use
+        // the filters that were active for this request.
+        if (initialRequestFilters != null) {
+          currentFilters = initialRequestFilters;
+        }
+        try {
+          writeWithFilters(
+              initialRequest,
+              initialRequestFilters != null ? initialRequestFilters : currentFilters,
+              initialRequestId);
+        } catch (Throwable t) {
+          // The request never reached the channel. The flow has already settled and the connection
+          // is already AWAITING_INITIAL, so no connecting-state cleanup will run for it: without
+          // this, the messages queued while connecting keep their buffers and their read-gate holds
+          // forever, and the client that queued them stays paused.
+          LOG.error("Unable to write the initial request to the upstream server", t);
+          if (initialRequest instanceof ReferenceCounted) {
+            ReferenceCounted request = (ReferenceCounted) initialRequest;
+            // write(Object) retained the request for the channel write that did not happen. Never
+            // drop the last reference: failAfterConnectionSucceeded() below releases the request's
+            // own one (and a rejected channel write already releases the message it was handed).
+            if (request.refCnt() > 1) {
+              request.release();
+            }
+          }
+          failAfterConnectionSucceeded(t);
+          return;
+        }
+      } else {
+        LOG.debug("Dropping initial request: {}", initialRequest);
+      }
+
+      // we're now done with the initialRequest: it's either been forwarded to the upstream server
+      // (HTTP requests), or
+      // completely dropped (HTTPS CONNECTs). if the initialRequest is reference counted (typically
+      // because the HttpObjectAggregator is in
+      // the pipeline to generate FullHttpRequests), we need to manually release it to avoid a
+      // memory leak.
+      resetInitialRequest();
+
+      // Now that the connection is fully established, send any messages that arrived while it was
+      // still connecting (issue #827).
+      flushPendingWrites();
+
+      // Phase 2 per-request MITM: release the CONNECT-created connection to pool so subsequent
+      // HTTP requests can borrow it via pool.getOrCreateConnection().
+      if (releaseToPoolOnConnectComplete) {
+        releaseToPoolOnConnectComplete = false;
+        releaseToPool();
+      }
     }
+  }
 
-    // we're now done with the initialRequest: it's either been forwarded to the upstream server
-    // (HTTP requests), or
-    // completely dropped (HTTPS CONNECTs). if the initialRequest is reference counted (typically
-    // because the HttpObjectAggregator is in
-    // the pipeline to generate FullHttpRequests), we need to manually release it to avoid a memory
-    // leak.
+  /**
+   * Terminal cleanup for an attempt whose connection flow has already settled successfully but
+   * which cannot be used to forward requests, because the state-transition callback or the initial
+   * write threw. No later connecting-state cleanup will run for it, so the queued writes must be
+   * failed (releasing their references and read-gate holds) and the connection closed here.
+   *
+   * <p>The state leaves the connecting states before the drain: {@link #write(Object)} reads that
+   * state under {@code connectLock} to decide between queueing and writing directly, and the lock
+   * is released before the asynchronous close completes. A write admitted after the drain would
+   * otherwise be queued with nothing left to flush or fail it.
+   */
+  private void failAfterConnectionSucceeded(Throwable cause) {
+    become(DISCONNECT_REQUESTED);
     resetInitialRequest();
-
-    // Phase 2 per-request MITM: release the CONNECT-created connection to pool so subsequent
-    // HTTP requests can borrow it via pool.getOrCreateConnection().
-    if (releaseToPoolOnConnectComplete) {
-      releaseToPoolOnConnectComplete = false;
-      releaseToPool();
-    }
+    failPendingWrites(cause);
+    disconnect();
   }
 
   private void resetInitialRequest() {
     if (initialRequest instanceof ReferenceCounted) {
       ((ReferenceCounted) initialRequest).release();
     }
+    initialRequestFilters = null;
+    initialRequestId = null;
   }
 
   /**
@@ -2006,15 +2366,9 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       new ResponseReadMonitor() {
         @Override
         protected void responseRead(HttpResponse httpResponse) {
-          // Pair this response with the oldest request written on this connection (FIFO).
-          // Interim 1xx responses (other than 101 Switching Protocols) do not complete the
-          // request, so the paired request ID is only consumed by a final response.
-          String requestId = pendingRequestIds.peek();
-          int statusCode = httpResponse.status().code();
-          if (statusCode < 100 || statusCode >= 200 || statusCode == 101) {
-            pendingRequestIds.poll();
-          }
-          currentResponseId = requestId;
+          // This monitor runs before readHTTPInitial() takes the answered request off its queue,
+          // so the oldest pending request is the one this response answers.
+          String requestId = oldestPendingRequestId();
           FullFlowContext flowContext =
               getClientConnection().flowContextForServerConnection(ProxyToServerConnection.this);
           for (ActivityTracker tracker : proxyServer.getActivityTrackers()) {

@@ -3,11 +3,7 @@ package org.littleshoot.proxy;
 import static org.assertj.core.api.Assumptions.assumeThat;
 
 import com.sun.management.UnixOperatingSystemMXBean;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
-import java.io.BufferedInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryUsage;
 import java.lang.management.OperatingSystemMXBean;
@@ -31,14 +27,17 @@ import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.HttpClientBuilder;
 import org.apache.http.ssl.SSLContextBuilder;
 import org.eclipse.jetty.server.*;
-import org.eclipse.jetty.server.handler.AbstractHandler;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
 import org.littleshoot.proxy.extras.SelfSignedSslEngineSource;
 
 public class TestUtils {
 
+  /**
+   * Fails a request whose response stalls instead of letting it hang until the CI step times out.
+   * The socket timeout limits the time between two packets, not the whole request.
+   */
   public static final RequestConfig REQUEST_TIMEOUT_CONFIG =
-      RequestConfig.custom().setConnectTimeout(5000).build();
+      RequestConfig.custom().setConnectTimeout(5000).setSocketTimeout(30_000).build();
 
   private TestUtils() {}
 
@@ -73,7 +72,16 @@ public class TestUtils {
    * @return Instance of Server
    */
   public static Server startWebServer(boolean enableHttps, String keyStorePath) {
-    final Server httpServer = createWebServer();
+    return startWebServer(enableHttps, keyStorePath, new ReadRequestBodyHandler(null));
+  }
+
+  /**
+   * Same as {@link #startWebServer(boolean, String)}, but requests are handled by the given
+   * handler.
+   */
+  public static Server startWebServer(boolean enableHttps, String keyStorePath, Handler handler) {
+    final Server httpServer = new Server(0);
+    httpServer.setHandler(handler);
 
     if (enableHttps) {
       // Add SSL connector
@@ -110,44 +118,6 @@ public class TestUtils {
     return new ServerConnector(httpServer, sslContextFactory, httpConnectionFactory);
   }
 
-  private static Server createWebServer() {
-    final Server httpServer = new Server(0);
-
-    httpServer.setHandler(
-        new AbstractHandler() {
-          @Override
-          public void handle(
-              String target,
-              Request baseRequest,
-              HttpServletRequest request,
-              HttpServletResponse response)
-              throws IOException {
-            if (request.getRequestURI().contains("hang")) {
-              System.out.println("Hanging as requested");
-              try {
-                Thread.sleep(90000);
-              } catch (InterruptedException ie) {
-                System.out.println("Stopped hanging due to interruption");
-              }
-            }
-
-            long numberOfBytesRead = 0;
-            try (InputStream in = new BufferedInputStream(request.getInputStream())) {
-              while (in.read() != -1) {
-                numberOfBytesRead += 1;
-              }
-            }
-            System.out.println("Done reading # of bytes: " + numberOfBytesRead);
-            response.setStatus(HttpServletResponse.SC_OK);
-            baseRequest.setHandled(true);
-            byte[] content = ("Received " + numberOfBytesRead + " bytes\n").getBytes();
-            response.addHeader("Content-Length", Integer.toString(content.length));
-            response.getOutputStream().write(content);
-          }
-        });
-    return httpServer;
-  }
-
   /**
    * Creates and starts an embedded web server on JVM-assigned HTTP and HTTPS ports. Each response
    * has a body that contains the specified contents.
@@ -158,38 +128,7 @@ public class TestUtils {
    */
   public static Server startWebServerWithResponse(boolean enableHttps, final byte[] content) {
     final Server httpServer = new Server(0);
-    httpServer.setHandler(
-        new AbstractHandler() {
-          @Override
-          public void handle(
-              String target,
-              Request baseRequest,
-              HttpServletRequest request,
-              HttpServletResponse response)
-              throws IOException {
-            if (request.getRequestURI().contains("hang")) {
-              System.out.println("Hanging as requested");
-              try {
-                Thread.sleep(90000);
-              } catch (InterruptedException ie) {
-                System.out.println("Stopped hanging due to interruption");
-              }
-            }
-
-            long numberOfBytesRead = 0;
-            try (InputStream in = new BufferedInputStream(request.getInputStream())) {
-              while (in.read() != -1) {
-                numberOfBytesRead += 1;
-              }
-            }
-            System.out.println("Done reading # of bytes: " + numberOfBytesRead);
-            response.setStatus(HttpServletResponse.SC_OK);
-            baseRequest.setHandled(true);
-
-            response.addHeader("Content-Length", Integer.toString(content.length));
-            response.getOutputStream().write(content);
-          }
-        });
+    httpServer.setHandler(new ReadRequestBodyHandler(content));
 
     if (enableHttps) {
       // Add SSL connector

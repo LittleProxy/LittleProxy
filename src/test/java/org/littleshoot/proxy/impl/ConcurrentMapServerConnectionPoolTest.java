@@ -1,6 +1,7 @@
 package org.littleshoot.proxy.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.*;
@@ -13,10 +14,14 @@ import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.traffic.GlobalTrafficShapingHandler;
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ScheduledExecutorService;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -51,7 +56,8 @@ class ConcurrentMapServerConnectionPoolTest {
     when(mockClientConnection.flowContextForServerConnection(any(ProxyToServerConnection.class)))
         .thenReturn(mock());
 
-    pool = new ConcurrentMapServerConnectionPool(mockProxyServer, mockTrafficHandler);
+    pool = new ConcurrentMapServerConnectionPool();
+    pool.initialize(mockProxyServer, mockTrafficHandler, java.util.Collections.emptyMap());
   }
 
   @AfterEach
@@ -148,6 +154,96 @@ class ConcurrentMapServerConnectionPoolTest {
   @Test
   void poolShouldHaveDefaultMaxTotalConnections() {
     assertThat(ConcurrentMapServerConnectionPool.DEFAULT_MAX_TOTAL_CONNECTIONS).isEqualTo(200);
+  }
+
+  @Test
+  void shouldRejectDoubleInitialize() {
+    ConcurrentMapServerConnectionPool other = new ConcurrentMapServerConnectionPool();
+    other.initialize(mockProxyServer, mockTrafficHandler, java.util.Collections.emptyMap());
+
+    try {
+      assertThatThrownBy(
+              () ->
+                  other.initialize(
+                      mockProxyServer, mockTrafficHandler, java.util.Collections.emptyMap()))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("already initialized");
+    } finally {
+      other.closeAll();
+    }
+  }
+
+  @Test
+  void shouldRejectMissingServer() {
+    ConcurrentMapServerConnectionPool other = new ConcurrentMapServerConnectionPool();
+
+    assertThatThrownBy(
+            () -> other.initialize(null, mockTrafficHandler, java.util.Collections.emptyMap()))
+        .isInstanceOf(NullPointerException.class)
+        .hasMessageContaining("server");
+  }
+
+  @Test
+  void shouldReadStandardOptionsFromInitialize() {
+    ConcurrentMapServerConnectionPool other = new ConcurrentMapServerConnectionPool();
+    Map<String, Object> options = new HashMap<>();
+    options.put(ServerConnectionPool.OPTION_MAX_CONNECTIONS_PER_HOST, 3);
+    options.put(ServerConnectionPool.OPTION_MAX_CONNECTIONS, 7);
+    options.put(ServerConnectionPool.OPTION_IDLE_TIMEOUT, Duration.ofSeconds(90));
+
+    try {
+      other.initialize(mockProxyServer, mockTrafficHandler, options);
+
+      assertThat(other.getMaxConnectionsPerHost()).isEqualTo(3);
+      assertThat(other.getMaxConnections()).isEqualTo(7);
+      assertThat(other.getIdleTimeout()).isEqualTo(Duration.ofSeconds(90));
+    } finally {
+      other.closeAll();
+    }
+  }
+
+  @Test
+  void shouldRemainInitializableAfterInvalidOption() {
+    ConcurrentMapServerConnectionPool other = new ConcurrentMapServerConnectionPool();
+    Map<String, Object> invalidOptions = new HashMap<>();
+    invalidOptions.put(ServerConnectionPool.OPTION_MAX_CONNECTIONS_PER_HOST, "not-a-number");
+
+    assertThatThrownBy(() -> other.initialize(mockProxyServer, mockTrafficHandler, invalidOptions))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(ServerConnectionPool.OPTION_MAX_CONNECTIONS_PER_HOST);
+
+    // A rejected option must not consume the one-shot guard, so the pool can be initialized again.
+    other.initialize(mockProxyServer, mockTrafficHandler, java.util.Collections.emptyMap());
+    try {
+      assertThat(other.getMaxConnectionsPerHost())
+          .isEqualTo(ConcurrentMapServerConnectionPool.DEFAULT_MAX_CONNECTIONS_PER_HOST);
+      assertThat(other.getMaxConnections())
+          .isEqualTo(ConcurrentMapServerConnectionPool.DEFAULT_MAX_TOTAL_CONNECTIONS);
+    } finally {
+      other.closeAll();
+    }
+  }
+
+  @Test
+  void shouldRemainInitializableAfterPostGuardFailure() {
+    ConcurrentMapServerConnectionPool other = new ConcurrentMapServerConnectionPool();
+    Map<String, Object> options = new HashMap<>();
+    options.put(ServerConnectionPool.OPTION_IDLE_TIMEOUT, Duration.ofMillis(1));
+
+    // A 1 ms timeout yields an eviction interval of 0, which the scheduler rejects. That failure
+    // happens after the one-shot guard is taken, so the guard (and the partially applied timeout)
+    // must be rolled back so a failed initialize leaves the instance re-initializable.
+    assertThatThrownBy(() -> other.initialize(mockProxyServer, mockTrafficHandler, options))
+        .isInstanceOf(IllegalArgumentException.class);
+
+    other.initialize(mockProxyServer, mockTrafficHandler, java.util.Collections.emptyMap());
+    try {
+      assertThat(other.getIdleTimeout()).isNull();
+      assertThat(other.getMaxConnectionsPerHost())
+          .isEqualTo(ConcurrentMapServerConnectionPool.DEFAULT_MAX_CONNECTIONS_PER_HOST);
+    } finally {
+      other.closeAll();
+    }
   }
 
   // -----------------------------------------------------------------------
@@ -248,6 +344,64 @@ class ConcurrentMapServerConnectionPoolTest {
         pool.getOrCreateConnection("example.com:80", null, mockClientConnection, filters, request);
 
     assertThat(result).isSameAs(conn);
+  }
+
+  @Test
+  @DisplayName("a MITM'd request borrows a connection that talks TLS to the server as the MITM")
+  void mitmdRequestBorrowsMitmEncryptedConnection() throws Exception {
+    ProxyToServerConnection mitmConn = createMockConnection(true, true);
+    when(mitmConn.isMitmEncrypted()).thenReturn(true);
+    registerInPool(mitmConn, "example.com:443:direct");
+    pool.releaseConnection(mitmConn);
+    when(mockClientConnection.isMitming()).thenReturn(true);
+
+    assertThat(borrow("example.com:443", HttpMethod.GET, "/")).isSameAs(mitmConn);
+  }
+
+  @Test
+  @DisplayName("a MITM'd request never borrows a plain connection, even to the same host and port")
+  void mitmdRequestDoesNotBorrowPlainConnection() throws Exception {
+    ProxyToServerConnection plainConn = createMockConnection(true, true);
+    registerInPool(plainConn, "example.com:443:direct");
+    pool.releaseConnection(plainConn);
+    when(mockClientConnection.isMitming()).thenReturn(true);
+
+    ProxyToServerConnection result = borrow("example.com:443", HttpMethod.GET, "/");
+
+    assertThat(result).isNotNull().isNotSameAs(plainConn);
+    Queue<?> queue =
+        ((java.util.Map<String, Queue<?>>) getField(pool, "availableConnectionsByHostAndPort"))
+            .get("example.com:443:direct");
+    assertThat(queue).as("the plain connection stays available").hasSize(1);
+  }
+
+  @Test
+  @DisplayName("a plain request never borrows a connection set up for MITM'd requests")
+  void plainRequestDoesNotBorrowMitmEncryptedConnection() throws Exception {
+    ProxyToServerConnection mitmConn = createMockConnection(true, true);
+    when(mitmConn.isMitmEncrypted()).thenReturn(true);
+    registerInPool(mitmConn, "example.com:443:direct");
+    pool.releaseConnection(mitmConn);
+
+    ProxyToServerConnection result =
+        borrow("example.com:443", HttpMethod.GET, "http://example.com:443/");
+
+    assertThat(result).isNotNull().isNotSameAs(mitmConn);
+  }
+
+  private @Nullable ProxyToServerConnection borrow(
+      String serverHostAndPort, HttpMethod method, String uri) {
+    HttpRequest request = new DefaultHttpRequest(HttpVersion.HTTP_1_1, method, uri);
+    HttpFilters filters =
+        new HttpFiltersAdapter(request) {
+          @Override
+          public InetSocketAddress proxyToServerResolutionStarted(
+              String resolvingServerHostAndPort) {
+            return null;
+          }
+        };
+    return pool.getOrCreateConnection(
+        serverHostAndPort, null, mockClientConnection, filters, request);
   }
 
   @Test

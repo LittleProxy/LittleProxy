@@ -39,7 +39,7 @@ import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.handler.traffic.GlobalTrafficShapingHandler;
-import io.netty.util.ReferenceCounted;
+import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.Future;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -59,6 +59,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLSession;
@@ -111,8 +112,13 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
   private final Map<String, ProxyToServerConnection> serverConnectionsByHostAndPort =
       new ConcurrentHashMap<>();
 
-  /** Keep track of how many servers are currently in the process of connecting. */
-  private final AtomicInteger numberOfCurrentlyConnectingServers = new AtomicInteger(0);
+  /**
+   * How many reasons this client's reads are currently paused: one per server connection whose
+   * connection flow is in progress, plus one per message queued on a connection that is still being
+   * established (see {@link #deferredWriteQueued()}). Reading resumes when this reaches zero, so
+   * every increment must be matched by exactly one {@link #resumeReadingIfNecessary()}.
+   */
+  private final AtomicInteger readGateHolds = new AtomicInteger(0);
 
   /** Keep track of proxy protocol header */
   @Nullable private volatile HAProxyMessage haProxyMessage;
@@ -126,6 +132,24 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
   /** This is the current server connection that we're using while transferring chunked data. */
   @Nullable private volatile ProxyToServerConnection currentServerConnection;
 
+  /**
+   * Sets the current server connection. Package-private so tests can drive disconnect handling
+   * without a full request round-trip.
+   */
+  void setCurrentServerConnection(@Nullable ProxyToServerConnection serverConnection) {
+    this.currentServerConnection = serverConnection;
+  }
+
+  /**
+   * Tracks a server connection for {@code serverHostAndPort} in {@code
+   * serverConnectionsByHostAndPort}. Package-private so tests can drive {@link #disconnected()}
+   * without a full request round-trip; production code only populates the map in {@code
+   * readHTTPInitial} (for non-pooled connections, and for CONNECT over a shared MITM pool).
+   */
+  void trackServerConnection(String serverHostAndPort, ProxyToServerConnection serverConnection) {
+    serverConnectionsByHostAndPort.put(serverHostAndPort, requireNonNull(serverConnection));
+  }
+
   private final Map<ProxyToServerConnection, FullFlowContext> serverFlowContexts =
       new ConcurrentHashMap<>();
 
@@ -134,8 +158,8 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
 
   @Nullable private volatile SSLSession clientSslSession;
 
-  /** Tracks whether this ClientToProxyConnection is current doing MITM. */
-  private volatile boolean mitming;
+  /** The host and port of the {@code CONNECT} being MITM'd, or null when not MITMing. */
+  private final AtomicReference<@Nullable String> mitmHostAndPort = new AtomicReference<>();
 
   private final AtomicBoolean authenticated = new AtomicBoolean();
 
@@ -150,8 +174,14 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
   /** Cached FlowContext for consistent timing data across client lifecycle events. */
   private final FlowContext clientFlowContext;
 
-  /** The current HTTP request that this connection is currently servicing. */
-  @Nullable private volatile HttpRequest currentRequest;
+  /**
+   * A copy of the HTTP request that this connection is currently servicing (null if none). When
+   * request aggregation is enabled, the copy holds a pooled buffer and must be released via {@link
+   * #resetCurrentRequest()} once the request is done. It is swapped atomically because it is
+   * released from both the client event loop ({@code doReadHTTPInitial}, {@code disconnected}) and
+   * the server event loop ({@code respond}, {@code timedOut(ProxyToServerConnection)}).
+   */
+  private final AtomicReference<@Nullable HttpRequest> currentRequest = new AtomicReference<>();
 
   /**
    * The identifier of the request most recently read from the client, or null when no {@link
@@ -248,15 +278,14 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    * <p>Note - the "server" could be a chained proxy, not the final endpoint for the request.
    */
   private ConnectionState doReadHTTPInitial(HttpRequest httpRequest) {
-    resetCurrentRequest();
-    // Make a copy of the original request
-    currentRequest = copy(httpRequest);
+    // Make a copy of the original request, releasing the copy of the previous one (if any)
+    HttpRequest originalRequest = copy(httpRequest);
+    ReferenceCountUtil.release(currentRequest.getAndSet(originalRequest));
 
     // Set up our filters based on the original request. If the HttpFiltersSource returns null
     // (meaning the request/response
     // should not be filtered), fall back to the default no-op filter source.
-    HttpFilters filterInstance =
-        proxyServer.getFiltersSource().filterRequest(requireNonNull(currentRequest), ctx);
+    HttpFilters filterInstance = proxyServer.getFiltersSource().filterRequest(originalRequest, ctx);
     currentFilters = requireNonNullElse(filterInstance, NOOP_FILTER);
 
     // Send the request through the clientToProxyRequest filter, and respond with the short-circuit
@@ -614,10 +643,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
   }
 
   private void resetCurrentRequest() {
-    if (currentRequest != null && currentRequest instanceof ReferenceCounted) {
-      ((ReferenceCounted) currentRequest).release();
-    }
-    currentRequest = null;
+    ReferenceCountUtil.release(currentRequest.getAndSet(null));
   }
 
   private void switchToWebSocketProtocol(final ProxyToServerConnection serverConnection) {
@@ -653,6 +679,9 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
 
         protected Future<?> execute() {
           LOG.debug("Responding with CONNECT successful");
+          // The CONNECT request is done: from now on the channel carries either a raw tunnel or
+          // (with MITM) new requests, so no HTTP response will ever release its copy.
+          resetCurrentRequest();
           HttpResponse response =
               ProxyUtils.createFullHttpResponse(HttpVersion.HTTP_1_1, CONNECTION_ESTABLISHED);
           ProxyUtils.addVia(response, proxyServer.getProxyAlias());
@@ -675,6 +704,52 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     // first request (readHTTPInitial). The header isn't available yet at channel-active time.
   }
 
+  /**
+   * Called when {@code serverConnection} closed after a request was written to it but before the
+   * response to that request was complete. Without this, a client whose connection to the proxy
+   * stays open would wait forever for a response that will never come (#854).
+   *
+   * <p>If no part of the response has reached the client yet, it gets a 502 Bad Gateway. If the
+   * response was cut off in the middle, the only way left to tell the client is to close its
+   * connection.
+   *
+   * @param responseStarted whether the server had already started sending the response
+   */
+  void serverClosedBeforeResponseCompleted(
+      ProxyToServerConnection serverConnection, boolean responseStarted) {
+    if (currentServerConnection != serverConnection || isTunneling()) {
+      // not the connection this client is waiting on, or raw bytes for which no HTTP response fits
+      return;
+    }
+    // Keep currentServerConnection as it is: a DISCONNECTED server connection reconnects on its
+    // next write, and clearing it here would make the client's idle timeout treat the client as
+    // idle and close it (e.g. right after a 504 for a server idle timeout, which also ends here).
+    if (responseStarted) {
+      LOG.warn("Server closed the connection in the middle of the response, closing the client");
+      disconnect();
+      return;
+    }
+    // currentRequest is cleared once any response reaches the client (e.g. a 504 after an idle
+    // timeout); if it is gone, the client is not waiting for anything any more.
+    HttpRequest request = currentRequest.get();
+    if (request == null) {
+      return;
+    }
+    LOG.warn("Server closed the connection before responding to {}", request.uri());
+    // if the client is still sending the request body, the rest of it cannot be parsed as a new
+    // request: close the connection after the 502 instead of keeping it alive
+    boolean clientStillSendingBody = is(AWAITING_CHUNK);
+    boolean keepAlive = writeBadGateway(request);
+    if (keepAlive && !clientStillSendingBody) {
+      become(AWAITING_INITIAL);
+    } else {
+      become(DISCONNECT_REQUESTED);
+      if (keepAlive) {
+        disconnect();
+      }
+    }
+  }
+
   void timedOut(ProxyToServerConnection serverConnection) {
     if (currentServerConnection == serverConnection
         && lastReadTime > currentServerConnection.lastReadTime) {
@@ -682,7 +757,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       // client.
       LOG.warn("Server timed out: {}", currentServerConnection);
       currentFilters.serverToProxyResponseTimedOut();
-      writeGatewayTimeout(currentRequest);
+      writeGatewayTimeout(currentRequest.get());
     }
   }
 
@@ -718,7 +793,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
             // no initial request has been written to the server
             && !requestHasBeenWritten
             // there are no current request from the client
-            && currentRequest == null)
+            && currentRequest.get() == null)
         ||
         // The client hasn't sent data as recently as the server
         // - Both sides are idle (no activity on either end)
@@ -733,15 +808,39 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
   @Override
   protected void disconnected() {
     super.disconnected();
+    // the client may disconnect before the response arrives, in which case respond() never runs
+    resetCurrentRequest();
+    // A pooled connection is not tracked in serverConnectionsByHostAndPort, so drain this client's
+    // queued writes explicitly before the connection can be handed to another client. The client
+    // stops reading while a connection flow is in progress, so at most one connection can hold
+    // writes queued by this client. The current connection may also be tracked in
+    // serverConnectionsByHostAndPort below (non-pooled and CONNECT connections are), in which case
+    // it is drained a second time there; that is harmless because both drains are client-scoped.
+    ProxyToServerConnection current = currentServerConnection;
+    if (current != null) {
+      current.failPendingWritesFor(this);
+    }
     // Responses can no longer be written; drop any leftover pairings so they cannot be
     // attributed to a future response on this connection.
     responseRequestIds.clear();
     boolean poolSharedMitm = proxyServer.isPoolSharedMitmConnections();
     boolean poolPerRequest = proxyServer.isPoolPerRequestInMitm();
     for (ProxyToServerConnection serverConnection : serverConnectionsByHostAndPort.values()) {
+      boolean survives = poolSharedMitm && !poolPerRequest && serverConnection.isManagedByPool();
+      if (survives) {
+        // The connection is released to the pool below, so it survives this client: only the writes
+        // queued by THIS client can be failed. Another client may have borrowed the connection
+        // while it was still connecting and queued writes on it; those must survive so that
+        // client's request is not truncated.
+        serverConnection.failPendingWritesFor(this);
+      } else {
+        // This connection dies with the client, so nothing queued on it can ever be written;
+        // release them all.
+        serverConnection.failPendingWrites(new Exception("Client disconnected"));
+      }
       // Phase 1: release pooled MITM connections back to the pool
       // Phase 2: connections are already in pool after each response, no release needed
-      if (poolSharedMitm && !poolPerRequest && serverConnection.isManagedByPool()) {
+      if (survives) {
         serverConnection.releaseToPool();
       } else {
         serverConnection.disconnect();
@@ -750,10 +849,16 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     recordClientDisconnected();
   }
 
-  /** Called when {@link ProxyToServerConnection} starts its connection flow. */
+  /**
+   * Called when this client starts waiting on a server connection's setup: either the connection's
+   * {@link ConnectionFlow} is starting, or one of this client's writes was deferred on the
+   * still-connecting connection ({@link ProxyToServerConnection#write(Object)}). Stops reading and
+   * counts the wait, so that reading resumes exactly when this client's last wait on a connecting
+   * server ends.
+   */
   protected void serverConnectionFlowStarted(ProxyToServerConnection serverConnection) {
     stopReading();
-    numberOfCurrentlyConnectingServers.incrementAndGet();
+    readGateHolds.incrementAndGet();
   }
 
   /**
@@ -820,10 +925,17 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     // the connection to the server failed, so disconnect the server and remove the
     // ProxyToServerConnection from the
     // map of open server connections
+    serverConnection.failPendingWrites(new Exception("Connection to server failed"));
     serverConnection.disconnect();
     serverConnectionsByHostAndPort.remove(serverConnection.getServerHostAndPort());
 
     boolean keepAlive = writeBadGateway(initialRequest);
+
+    // the failed server connection is dead: forget it, so the client's idle timeout can close the
+    // client (it no longer waits for any server) and the dead connection isn't kept reachable
+    if (currentServerConnection == serverConnection) {
+      currentServerConnection = null;
+    }
     if (keepAlive) {
       become(AWAITING_INITIAL);
     } else {
@@ -831,9 +943,26 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     }
   }
 
+  /**
+   * Pauses reading from this client while a message it wrote is queued on a connection that is
+   * still being established, and takes one read-gate hold for it. Used for every client that queues
+   * a write, not only the one that started the connection flow: a pooled connection can be borrowed
+   * while it is still connecting, and each client's reads must balance on their own.
+   */
+  void deferredWriteQueued() {
+    stopReading();
+    readGateHolds.incrementAndGet();
+  }
+
+  /** Releases one hold taken by {@link #deferredWriteQueued()}. */
+  void deferredWriteFinished() {
+    resumeReadingIfNecessary();
+  }
+
+  /** Releases one hold on this client's reads, resuming them once none is left. */
   private void resumeReadingIfNecessary() {
-    if (numberOfCurrentlyConnectingServers.decrementAndGet() == 0) {
-      LOG.debug("All servers have finished attempting to connect, resuming reading from client.");
+    if (readGateHolds.decrementAndGet() == 0) {
+      LOG.debug("No connection setup is pending, resuming reading from client.");
       resumeReading();
     }
   }
@@ -1684,10 +1813,20 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     return true;
   }
 
-  /** Identify the host and port for a request. */
+  /**
+   * Identify the host and port for a request.
+   *
+   * <p>A MITM'd request goes to the {@code CONNECT} target rather than to its {@code Host} header:
+   * clients omit the default port from the header, so it would not match the key of the server
+   * connection the {@code CONNECT} set up (#856).
+   */
   @NonNull
   @CheckReturnValue
-  private String identifyHostAndPort(@NonNull HttpRequest httpRequest) {
+  String identifyHostAndPort(@NonNull HttpRequest httpRequest) {
+    String connectHostAndPort = mitmHostAndPort.get();
+    if (connectHostAndPort != null) {
+      return connectHostAndPort;
+    }
     String hostAndPort = ProxyUtils.parseHostAndPort(httpRequest);
     if (StringUtils.isBlank(hostAndPort)) {
       List<String> hosts = httpRequest.headers().getAll(HttpHeaderNames.HOST);
@@ -1716,11 +1855,15 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
   }
 
   public boolean isMitming() {
-    return mitming;
+    return mitmHostAndPort.get() != null;
   }
 
-  protected void setMitming(boolean isMitming) {
-    mitming = isMitming;
+  /** A client connection MITMs a single {@code CONNECT} target, the first one set. */
+  void startMitming(String connectHostAndPort) {
+    if (!mitmHostAndPort.compareAndSet(null, connectHostAndPort)) {
+      LOG.debug(
+          "Already MITMing {}, ignoring CONNECT to {}", mitmHostAndPort.get(), connectHostAndPort);
+    }
   }
 
   /* *************************************************************************
