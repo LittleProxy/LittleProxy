@@ -190,15 +190,20 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
      */
     private final HttpFilters filters;
 
+    /** The identifier of the request this message belongs to, if it is a request. */
+    @Nullable private final String requestId;
+
     PendingWrite(
         Object message,
         ChannelPromise promise,
         @Nullable ClientToProxyConnection clientConnection,
-        HttpFilters filters) {
+        HttpFilters filters,
+        @Nullable String requestId) {
       this.message = message;
       this.promise = promise;
       this.clientConnection = clientConnection;
       this.filters = filters;
+      this.requestId = requestId;
     }
   }
 
@@ -210,6 +215,12 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
   /** The filters active when {@link #initialRequest} was received. */
   @Nullable private volatile HttpFilters initialRequestFilters;
+
+  /**
+   * The identifier of {@link #initialRequest}, captured together with {@link
+   * #initialRequestFilters} and, like them, kept across connection retries.
+   */
+  @Nullable private volatile String initialRequestId;
 
   /**
    * Seeds the initial request. Package-private so tests can exercise {@link
@@ -260,6 +271,9 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   @Nullable private volatile HttpRequest answeredRequest;
 
   private volatile HttpFilters answeredFilters;
+
+  /** The identifier of {@link #answeredRequest}, or null when no tracker is registered. */
+  @Nullable private volatile String answeredRequestId;
 
   /**
    * Requests written to a non-pooled connection whose responses haven't started yet, oldest first,
@@ -597,15 +611,18 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       }
       answeredRequest = currentHttpRequest;
       answeredFilters = currentFilters;
+      answeredRequestId = pendingRequest != null ? pendingRequest.getRequestId() : null;
     } else {
       // Not currentHttpRequest/currentFilters: a pipelined request may already have replaced them.
       PendingRequest answered = interim ? unansweredRequests.peek() : unansweredRequests.poll();
       if (answered != null) {
         answeredRequest = answered.getRequest();
         answeredFilters = answered.getFilters();
+        answeredRequestId = answered.getRequestId();
       } else {
         answeredRequest = currentHttpRequest;
         answeredFilters = currentFilters;
+        answeredRequestId = null;
       }
     }
 
@@ -627,6 +644,16 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
       return AWAITING_INITIAL;
     }
+  }
+
+  /** The identifier of the oldest request on this connection still waiting for its response. */
+  @Nullable
+  private String oldestPendingRequestId() {
+    PendingRequest oldest =
+        connectionPool != null && channel != null
+            ? connectionPool.peekPendingRequest(channel)
+            : unansweredRequests.peek();
+    return oldest != null ? oldest.getRequestId() : null;
   }
 
   /**
@@ -696,16 +723,28 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    * #connectLock} (#863).
    */
   void write(Object msg, HttpFilters filters) {
+    write(msg, filters, null);
+  }
+
+  /**
+   * Like {@link #write(Object, HttpFilters)}, also pairing a request with its identifier so that
+   * {@link org.littleshoot.proxy.ActivityTracker}s get it with the response.
+   *
+   * @param requestId the identifier of the request being written, or null when no tracker is
+   *     registered or the message is not a request
+   */
+  void write(Object msg, HttpFilters filters, @Nullable String requestId) {
     currentFilters = filters;
-    writeWithFilters(msg, filters);
+    writeWithFilters(msg, filters, requestId);
   }
 
   @Override
   ChannelFuture write(Object msg) {
-    return writeWithFilters(msg, currentFilters);
+    return writeWithFilters(msg, currentFilters, null);
   }
 
-  private ChannelFuture writeWithFilters(Object msg, HttpFilters filters) {
+  private ChannelFuture writeWithFilters(
+      Object msg, HttpFilters filters, @Nullable String requestId) {
     LOG.debug("Requested write of {}", msg);
 
     if (msg instanceof ReferenceCounted) {
@@ -725,6 +764,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       // on a chained-proxy/SSL retry it is called again with the same initial request while a
       // pipelined request may already have switched currentFilters.
       this.initialRequestFilters = filters;
+      this.initialRequestId = requestId;
       connectAndWrite((HttpRequest) msg);
       return getClientConnection().channel.newSucceededFuture();
     } else {
@@ -747,7 +787,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
           // clients must get their reads back.
           client.deferredWriteQueued();
           ChannelPromise promise = client.channel.newPromise();
-          pendingWrites.add(new PendingWrite(msg, promise, client, filters));
+          pendingWrites.add(new PendingWrite(msg, promise, client, filters, requestId));
           return promise;
         }
       }
@@ -770,7 +810,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       }
 
       LOG.debug("Using existing connection to: {}", remoteAddress);
-      return doWrite(msg, filters);
+      return doWrite(msg, filters, requestId);
     }
   }
 
@@ -810,7 +850,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
           // run against the originating client and filters, not whatever request came last.
           currentFilters = queued.filters;
           setCurrentClientConnectionForRequest(queued.clientConnection);
-          doWrite(queued.message, queued.filters)
+          doWrite(queued.message, queued.filters, queued.requestId)
               .addListener(
                   future -> {
                     if (future.isSuccess()) {
@@ -904,19 +944,25 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    * response can arrive.
    */
   ChannelFuture doWrite(Object msg, HttpFilters filters) {
+    return doWrite(msg, filters, null);
+  }
+
+  /** Like {@link #doWrite(Object, HttpFilters)}, pairing a request with its identifier. */
+  ChannelFuture doWrite(Object msg, HttpFilters filters, @Nullable String requestId) {
     if (msg instanceof HttpRequest) {
       HttpRequest request = (HttpRequest) msg;
       if (connectionPool == null) {
         // Remember that we issued this HttpRequest for later
         currentHttpRequest = request;
-        unansweredRequests.add(new PendingRequest(getClientConnection(), request, filters));
+        unansweredRequests.add(
+            new PendingRequest(getClientConnection(), request, filters, requestId));
       }
 
       // For pooled connections, register pending request to support HTTP pipelining
       if (connectionPool != null && channel != null) {
         ClientToProxyConnection clientConn = getClientConnection();
         if (clientConn != null) {
-          connectionPool.registerPendingRequest(channel, clientConn, request, filters);
+          connectionPool.registerPendingRequest(channel, clientConn, request, filters, requestId);
           // Only when no response is in progress: markResponseComplete clears the field with a
           // compare-and-set and then looks for this pending request again, so a request registered
           // while the previous response completes is never lost (#858).
@@ -1204,7 +1250,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     }
 
     targetClientConnection.respond(
-        this, answeredFilters, answeredRequest, currentHttpResponse, httpObject);
+        this, answeredFilters, answeredRequest, currentHttpResponse, httpObject, answeredRequestId);
   }
 
   /**
@@ -1224,6 +1270,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     this.currentHttpResponse = null;
     this.answeredRequest = null;
     this.answeredFilters = HttpFiltersAdapter.NOOP_FILTER;
+    this.answeredRequestId = null;
     if (connectionPool != null) {
       this.currentHttpRequest = null;
       connectionPool.releaseConnection(this);
@@ -1236,6 +1283,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     HttpRequest completed = answeredRequest;
     answeredRequest = null;
     answeredFilters = HttpFiltersAdapter.NOOP_FILTER;
+    answeredRequestId = null;
     if (connectionPool != null) {
       // Only peek: readHTTPInitial takes the next pending request off the queue when its response
       // arrives. Taking it here as well would pair each later response with the request after it.
@@ -2165,7 +2213,8 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
         try {
           writeWithFilters(
               initialRequest,
-              initialRequestFilters != null ? initialRequestFilters : currentFilters);
+              initialRequestFilters != null ? initialRequestFilters : currentFilters,
+              initialRequestId);
         } catch (Throwable t) {
           // The request never reached the channel. The flow has already settled and the connection
           // is already AWAITING_INITIAL, so no connecting-state cleanup will run for it: without
@@ -2232,6 +2281,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       ((ReferenceCounted) initialRequest).release();
     }
     initialRequestFilters = null;
+    initialRequestId = null;
   }
 
   /**
@@ -2316,10 +2366,17 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       new ResponseReadMonitor() {
         @Override
         protected void responseRead(HttpResponse httpResponse) {
+          // This monitor runs before readHTTPInitial() takes the answered request off its queue,
+          // so the oldest pending request is the one this response answers.
+          String requestId = oldestPendingRequestId();
           FullFlowContext flowContext =
               getClientConnection().flowContextForServerConnection(ProxyToServerConnection.this);
           for (ActivityTracker tracker : proxyServer.getActivityTrackers()) {
-            tracker.responseReceivedFromServer(flowContext, httpResponse);
+            try {
+              tracker.responseReceivedFromServer(flowContext, httpResponse, requestId);
+            } catch (Exception e) {
+              LOG.error("Unable to responseReceivedFromServer", e);
+            }
           }
         }
       };

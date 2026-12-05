@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -60,9 +61,9 @@ class ProxyToServerConnectionPipeliningTest {
   @Test
   void eachResponseGoesToTheRequestItAnswers() throws Exception {
     ProxyToServerConnection connection = pooledConnection();
-    pool.registerPendingRequest(channel, clientA, requestA, filtersA);
-    pool.registerPendingRequest(channel, clientB, requestB, filtersB);
-    pool.registerPendingRequest(channel, clientC, requestC, filtersC);
+    pool.registerPendingRequest(channel, clientA, requestA, filtersA, "id-A");
+    pool.registerPendingRequest(channel, clientB, requestB, filtersB, "id-B");
+    pool.registerPendingRequest(channel, clientC, requestC, filtersC, "id-C");
 
     FullHttpResponse responseA = response();
     FullHttpResponse responseB = response();
@@ -73,11 +74,29 @@ class ProxyToServerConnectionPipeliningTest {
 
     ArgumentCaptor<HttpResponse> remembered = ArgumentCaptor.forClass(HttpResponse.class);
     verify(clientA)
-        .respond(eq(connection), eq(filtersA), eq(requestA), remembered.capture(), eq(responseA));
+        .respond(
+            eq(connection),
+            eq(filtersA),
+            eq(requestA),
+            remembered.capture(),
+            eq(responseA),
+            eq("id-A"));
     verify(clientB)
-        .respond(eq(connection), eq(filtersB), eq(requestB), remembered.capture(), eq(responseB));
+        .respond(
+            eq(connection),
+            eq(filtersB),
+            eq(requestB),
+            remembered.capture(),
+            eq(responseB),
+            eq("id-B"));
     verify(clientC)
-        .respond(eq(connection), eq(filtersC), eq(requestC), remembered.capture(), eq(responseC));
+        .respond(
+            eq(connection),
+            eq(filtersC),
+            eq(requestC),
+            remembered.capture(),
+            eq(responseC),
+            eq("id-C"));
 
     InOrder completions = inOrder(filtersA, filtersB, filtersC);
     completions.verify(filtersA).serverToProxyResponseReceived();
@@ -133,8 +152,8 @@ class ProxyToServerConnectionPipeliningTest {
   void interimResponseGoesThroughTheFiltersOfTheRequestItPrecedes() throws Exception {
     // Writing B made B's filters the connection's current ones.
     ProxyToServerConnection connection = pooledConnection(filtersB);
-    pool.registerPendingRequest(channel, clientA, requestA, filtersA);
-    pool.registerPendingRequest(channel, clientB, requestB, filtersB);
+    pool.registerPendingRequest(channel, clientA, requestA, filtersA, "id-A");
+    pool.registerPendingRequest(channel, clientB, requestB, filtersB, "id-B");
 
     FullHttpResponse interimA =
         new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.CONTINUE);
@@ -146,11 +165,29 @@ class ProxyToServerConnectionPipeliningTest {
 
     ArgumentCaptor<HttpResponse> remembered = ArgumentCaptor.forClass(HttpResponse.class);
     verify(clientA)
-        .respond(eq(connection), eq(filtersA), eq(requestA), remembered.capture(), eq(interimA));
+        .respond(
+            eq(connection),
+            eq(filtersA),
+            eq(requestA),
+            remembered.capture(),
+            eq(interimA),
+            eq("id-A"));
     verify(clientA)
-        .respond(eq(connection), eq(filtersA), eq(requestA), remembered.capture(), eq(finalA));
+        .respond(
+            eq(connection),
+            eq(filtersA),
+            eq(requestA),
+            remembered.capture(),
+            eq(finalA),
+            eq("id-A"));
     verify(clientB)
-        .respond(eq(connection), eq(filtersB), eq(requestB), remembered.capture(), eq(responseB));
+        .respond(
+            eq(connection),
+            eq(filtersB),
+            eq(requestB),
+            remembered.capture(),
+            eq(responseB),
+            eq("id-B"));
     verify(filtersA, times(1)).serverToProxyResponseReceived();
     verify(filtersB, times(1)).serverToProxyResponseReceived();
   }
@@ -174,7 +211,13 @@ class ProxyToServerConnectionPipeliningTest {
 
     ArgumentCaptor<HttpResponse> remembered = ArgumentCaptor.forClass(HttpResponse.class);
     verify(clientA)
-        .respond(eq(connection), eq(filtersB), eq(requestB), remembered.capture(), eq(responseB));
+        .respond(
+            eq(connection),
+            eq(filtersB),
+            eq(requestB),
+            remembered.capture(),
+            eq(responseB),
+            isNull());
   }
 
   @Test
@@ -195,7 +238,13 @@ class ProxyToServerConnectionPipeliningTest {
 
     ArgumentCaptor<HttpResponse> remembered = ArgumentCaptor.forClass(HttpResponse.class);
     verify(clientA)
-        .respond(eq(connection), eq(filtersB), eq(requestB), remembered.capture(), eq(responseB));
+        .respond(
+            eq(connection),
+            eq(filtersB),
+            eq(requestB),
+            remembered.capture(),
+            eq(responseB),
+            isNull());
   }
 
   private ProxyToServerConnection pooledConnection() throws UnknownHostException {

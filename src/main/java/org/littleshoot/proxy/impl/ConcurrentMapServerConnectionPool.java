@@ -272,9 +272,19 @@ public class ConcurrentMapServerConnectionPool implements ServerConnectionPool {
       ClientToProxyConnection clientConnection,
       HttpRequest request,
       HttpFilters filters) {
+    registerPendingRequest(channel, clientConnection, request, filters, null);
+  }
+
+  @Override
+  public void registerPendingRequest(
+      Channel channel,
+      ClientToProxyConnection clientConnection,
+      HttpRequest request,
+      HttpFilters filters,
+      @Nullable String requestId) {
     pendingRequestsByChannel
         .computeIfAbsent(channel, k -> new ConcurrentLinkedQueue<>())
-        .add(new PendingRequest(clientConnection, request, filters));
+        .add(new PendingRequest(clientConnection, request, filters, requestId));
   }
 
   @Override

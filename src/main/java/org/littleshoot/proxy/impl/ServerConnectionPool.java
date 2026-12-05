@@ -103,6 +103,23 @@ public interface ServerConnectionPool extends NamedService {
       HttpFilters filters);
 
   /**
+   * Like {@link #registerPendingRequest(Channel, ClientToProxyConnection, HttpRequest,
+   * HttpFilters)}, also remembering the request's identifier so the response can be reported to
+   * {@link org.littleshoot.proxy.ActivityTracker}s with it. The default implementation drops the
+   * identifier.
+   *
+   * @param requestId the request identifier, or null when no tracker is registered
+   */
+  default void registerPendingRequest(
+      Channel channel,
+      ClientToProxyConnection clientConnection,
+      HttpRequest request,
+      HttpFilters filters,
+      @Nullable String requestId) {
+    registerPendingRequest(channel, clientConnection, request, filters);
+  }
+
+  /**
    * Gets and removes the oldest pending request for the given channel (FIFO order for pipelining).
    *
    * @param channel the server channel
