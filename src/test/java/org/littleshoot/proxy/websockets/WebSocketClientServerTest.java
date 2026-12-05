@@ -1,8 +1,13 @@
 package org.littleshoot.proxy.websockets;
 
+import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Optional;
@@ -89,6 +94,46 @@ public final class WebSocketClientServerTest {
   @Timeout(TEST_TIMEOUT_SECONDS)
   public void proxiedSecureConnectionHttpsScheme(final boolean transparent) throws Exception {
     testIntegration(true, true, "https", transparent);
+  }
+
+  /**
+   * The shared connection pool decides on the request as the client sent it, where the Upgrade
+   * token is only in Proxy-Connection, so it treats it as plain HTTP. The proxy must then not turn
+   * it into a WebSocket handshake either, or the upgrade would take over a pooled connection.
+   */
+  @Test
+  @Timeout(TEST_TIMEOUT_SECONDS)
+  public void upgradeTokenOnlyInProxyConnectionIsNotForwarded() throws Exception {
+    final InetSocketAddress serverAddress = server.start(false, CONNECT_TIMEOUT);
+    proxy =
+        DefaultHttpProxyServer.bootstrap().withPort(0).withSharedServerConnectionPool(true).start();
+    final InetSocketAddress proxyAddress = proxy.getListenAddress();
+    final String target = serverAddress.getHostString() + ":" + serverAddress.getPort();
+
+    try (Socket socket = new Socket(proxyAddress.getHostString(), proxyAddress.getPort())) {
+      socket.setSoTimeout((int) RESPONSE_TIMEOUT.toMillis());
+      final OutputStream out = socket.getOutputStream();
+      out.write(
+          ("GET http://"
+                  + target
+                  + WebSocketServer.WEBSOCKET_PATH
+                  + " HTTP/1.1\r\n"
+                  + "Host: "
+                  + target
+                  + "\r\n"
+                  + "Connection: keep-alive\r\n"
+                  + "Proxy-Connection: Upgrade\r\n"
+                  + "Upgrade: websocket\r\n"
+                  + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                  + "Sec-WebSocket-Version: 13\r\n"
+                  + "\r\n")
+              .getBytes(US_ASCII));
+      out.flush();
+
+      final BufferedReader in =
+          new BufferedReader(new InputStreamReader(socket.getInputStream(), US_ASCII));
+      assertThat(in.readLine()).isEqualTo("HTTP/1.1 400 Bad Request");
+    }
   }
 
   private void testIntegration(final boolean withSsl) throws Exception {
