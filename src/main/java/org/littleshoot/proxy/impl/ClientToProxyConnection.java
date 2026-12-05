@@ -74,6 +74,7 @@ import org.littleshoot.proxy.ChainedProxyType;
 import org.littleshoot.proxy.FlowContext;
 import org.littleshoot.proxy.FullFlowContext;
 import org.littleshoot.proxy.HttpFilters;
+import org.littleshoot.proxy.HttpFiltersSource;
 import org.littleshoot.proxy.ProxyAuthenticator;
 import org.littleshoot.proxy.SslEngineSource;
 
@@ -1154,10 +1155,12 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
             proxyServer.getMaxHeaderSize(),
             proxyServer.getMaxChunkSize()));
 
-    // Enable aggregation for filtering if necessary
-    int numberOfBytesToBuffer = proxyServer.getFiltersSource().getMaximumRequestBufferSizeInBytes();
+    // Enable aggregation for filtering if necessary; HttpFiltersSource.shouldBufferRequest()
+    // decides per request whether it is actually buffered
+    HttpFiltersSource filtersSource = proxyServer.getFiltersSource();
+    int numberOfBytesToBuffer = filtersSource.getMaximumRequestBufferSizeInBytes();
     if (numberOfBytesToBuffer > 0) {
-      aggregateContentForFiltering(pipeline, numberOfBytesToBuffer);
+      SelectiveRequestBuffering.addTo(pipeline, filtersSource, numberOfBytesToBuffer);
     }
 
     pipeline.addLast(HTTP_REQUEST_READ_MONITOR_NAME, requestReadMonitor);

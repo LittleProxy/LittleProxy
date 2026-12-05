@@ -30,6 +30,31 @@ public interface HttpFiltersSource {
   int getMaximumRequestBufferSizeInBytes();
 
   /**
+   * Decide whether the given incoming request should be buffered. Only consulted when {@link
+   * #getMaximumRequestBufferSizeInBytes()} returns a positive value.
+   *
+   * <p>Returning {@code true} (the default) makes LittleProxy aggregate the request into a {@link
+   * FullHttpRequest} with its content decompressed, subject to {@link
+   * #getMaximumRequestBufferSizeInBytes()}. Returning {@code false} lets this request pass through
+   * unbuffered and unmodified, exactly as if buffering was disabled: the {@link HttpFilters}
+   * request filtering methods receive it chunk by chunk, and it is not subject to the maximum
+   * buffer size.
+   *
+   * <p>This allows, for example, to buffer (and possibly short-circuit) small requests to one
+   * particular host, while streaming all other requests (e.g. large uploads) through the proxy.
+   *
+   * <p>Called once per request, on the client channel's event loop, before {@link
+   * #filterRequest(HttpRequest, ChannelHandlerContext)}. The request has not been modified by any
+   * filters yet and must not be modified here.
+   *
+   * @param request the incoming request (without content)
+   * @return whether to buffer this request
+   */
+  default boolean shouldBufferRequest(@NonNull HttpRequest request) {
+    return true;
+  }
+
+  /**
    * Indicate how many (if any) bytes to buffer for incoming {@link HttpResponse}s. A value of 0 or
    * less indicates that no buffering should happen and that messages will be passed to the {@link
    * HttpFilters} response filtering methods chunk by chunk. A positive value will cause LittleProxy
