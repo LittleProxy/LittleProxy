@@ -255,6 +255,8 @@ public final class KeepAliveTest {
                   + "Gateway Timeout");
     }
 
+    // check well within the idle timeout: an idle client is closed once it has expired (#53)
+    socket.setSoTimeout(500);
     assertThat(SocketClientUtil.isSocketReadyToRead(socket))
         .as("Expected connection to proxy server to be open and readable")
         .isTrue();
