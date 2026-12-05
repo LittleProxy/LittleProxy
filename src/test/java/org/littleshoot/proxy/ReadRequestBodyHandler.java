@@ -2,13 +2,17 @@ package org.littleshoot.proxy;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
 import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import org.eclipse.jetty.http.HttpHeader;
+import org.eclipse.jetty.http.HttpStatus;
+import org.eclipse.jetty.io.Content;
+import org.eclipse.jetty.server.Handler;
 import org.eclipse.jetty.server.Request;
-import org.eclipse.jetty.server.handler.AbstractHandler;
+import org.eclipse.jetty.server.Response;
+import org.eclipse.jetty.util.Callback;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,7 +27,7 @@ import org.slf4j.LoggerFactory;
  *
  * <p>If the request URI contains "hang", the handler sleeps for 90 seconds before responding.
  */
-final class ReadRequestBodyHandler extends AbstractHandler {
+final class ReadRequestBodyHandler extends Handler.Abstract {
   private static final Logger log = LoggerFactory.getLogger(ReadRequestBodyHandler.class);
 
   private final byte @Nullable [] content;
@@ -37,10 +41,8 @@ final class ReadRequestBodyHandler extends AbstractHandler {
   }
 
   @Override
-  public void handle(
-      String target, Request baseRequest, HttpServletRequest request, HttpServletResponse response)
-      throws IOException {
-    if (request.getRequestURI().contains("hang")) {
+  public boolean handle(Request request, Response response, Callback callback) throws IOException {
+    if (request.getHttpURI().getPath().contains("hang")) {
       log.info("Hanging as requested");
       try {
         Thread.sleep(90000);
@@ -50,7 +52,7 @@ final class ReadRequestBodyHandler extends AbstractHandler {
     }
 
     long numberOfBytesRead = 0;
-    try (InputStream in = new BufferedInputStream(request.getInputStream())) {
+    try (InputStream in = new BufferedInputStream(Content.Source.asInputStream(request))) {
       while (in.read() != -1) {
         numberOfBytesRead += 1;
       }
@@ -59,9 +61,9 @@ final class ReadRequestBodyHandler extends AbstractHandler {
 
     byte[] body =
         content != null ? content : ("Received " + numberOfBytesRead + " bytes\n").getBytes(UTF_8);
-    response.setStatus(HttpServletResponse.SC_OK);
-    baseRequest.setHandled(true);
-    response.addHeader("Content-Length", Integer.toString(body.length));
-    response.getOutputStream().write(body);
+    response.setStatus(HttpStatus.OK_200);
+    response.getHeaders().put(HttpHeader.CONTENT_LENGTH, body.length);
+    response.write(true, ByteBuffer.wrap(body), callback);
+    return true;
   }
 }

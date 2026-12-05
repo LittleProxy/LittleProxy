@@ -6,10 +6,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpRequest;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -22,9 +21,13 @@ import org.apache.http.HttpResponse;
 import org.apache.http.client.methods.HttpGet;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.util.EntityUtils;
+import org.eclipse.jetty.http.HttpHeader;
+import org.eclipse.jetty.http.HttpStatus;
+import org.eclipse.jetty.server.Handler;
 import org.eclipse.jetty.server.Request;
+import org.eclipse.jetty.server.Response;
 import org.eclipse.jetty.server.Server;
-import org.eclipse.jetty.server.handler.AbstractHandler;
+import org.eclipse.jetty.util.Callback;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -211,15 +214,11 @@ final class MitmPerRequestPoolNewConnectionTest {
   }
 
   /** Answers every request, holding "/slow" until the test releases it. */
-  private final class BlockingHandler extends AbstractHandler {
+  private final class BlockingHandler extends Handler.Abstract {
     @Override
-    public void handle(
-        String target,
-        Request baseRequest,
-        HttpServletRequest request,
-        HttpServletResponse response)
+    public boolean handle(Request request, Response response, Callback callback)
         throws IOException {
-      if (request.getRequestURI().equals("/slow")) {
+      if (request.getHttpURI().getPath().equals("/slow")) {
         slowRequestReceived.countDown();
         try {
           if (!releaseSlowRequest.await(20, SECONDS)) {
@@ -231,10 +230,10 @@ final class MitmPerRequestPoolNewConnectionTest {
         }
       }
       byte[] body = "Received 0 bytes\n".getBytes(UTF_8);
-      response.setStatus(HttpServletResponse.SC_OK);
-      response.setContentLength(body.length);
-      baseRequest.setHandled(true);
-      response.getOutputStream().write(body);
+      response.setStatus(HttpStatus.OK_200);
+      response.getHeaders().put(HttpHeader.CONTENT_LENGTH, body.length);
+      response.write(true, ByteBuffer.wrap(body), callback);
+      return true;
     }
   }
 }
