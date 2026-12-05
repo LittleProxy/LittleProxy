@@ -9,6 +9,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.http.HttpHeaders;
 import org.apache.http.HttpHost;
 import org.apache.http.HttpResponse;
@@ -32,10 +33,19 @@ final class MitmServerClosesConnectionTest {
   private final WireMockServer mockServer =
       new WireMockServer(options().dynamicPort().dynamicHttpsPort());
 
+  private final AtomicInteger clientConnections = new AtomicInteger();
+
   private final HttpProxyServer proxyServer =
       DefaultHttpProxyServer.bootstrap()
           .withPort(0)
           .withManInTheMiddle(new TestMitmManager())
+          .plusActivityTracker(
+              new ActivityTrackerAdapter() {
+                @Override
+                public void clientConnected(FlowContext flowContext) {
+                  clientConnections.incrementAndGet();
+                }
+              })
           .start();
 
   @AfterEach
@@ -64,6 +74,9 @@ final class MitmServerClosesConnectionTest {
         assertThat(EntityUtils.toString(response.getEntity())).isEqualTo("success");
       }
     }
+    assertThat(clientConnections.get())
+        .as("the client must open a new connection after each closed one")
+        .isEqualTo(2);
   }
 
   @Test
@@ -71,12 +84,17 @@ final class MitmServerClosesConnectionTest {
     startServer(okResponse());
 
     try (CloseableHttpClient client = createClient()) {
-      HttpResponse response = execute(client);
+      for (int i = 1; i <= 2; i++) {
+        HttpResponse response = execute(client);
 
-      assertThat(response.getStatusLine().getStatusCode()).isEqualTo(200);
-      assertThat(response.getFirstHeader(HttpHeaders.CONNECTION)).isNull();
-      assertThat(EntityUtils.toString(response.getEntity())).isEqualTo("success");
+        assertThat(response.getStatusLine().getStatusCode()).as("request %d", i).isEqualTo(200);
+        assertThat(response.getFirstHeader(HttpHeaders.CONNECTION)).as("request %d", i).isNull();
+        assertThat(EntityUtils.toString(response.getEntity())).isEqualTo("success");
+      }
     }
+    assertThat(clientConnections.get())
+        .as("both requests must go over the same client connection")
+        .isEqualTo(1);
   }
 
   private static ResponseDefinitionBuilder okResponse() {

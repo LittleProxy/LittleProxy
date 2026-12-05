@@ -601,8 +601,10 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       }
 
       // With MITM, closing the server connection also closes the client connection (see
-      // serverDisconnected), so check this before the Connection header is stripped.
-      boolean closingClientConnection = isMitming() && !HttpUtil.isKeepAlive(httpResponse);
+      // serverDisconnected), so check this before the Connection header is stripped. A transparent
+      // proxy doesn't strip it, so there is nothing to restore.
+      boolean closingClientConnection =
+          isMitming() && !proxyServer.isTransparent() && !HttpUtil.isKeepAlive(httpResponse);
 
       fixHttpVersionHeaderIfNecessary(httpResponse);
       modifyResponseHeadersToReflectProxying(httpResponse);
