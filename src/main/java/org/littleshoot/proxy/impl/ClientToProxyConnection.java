@@ -1476,9 +1476,12 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
 
       // Remove sdch from encodings we accept since we can't decode it.
       ProxyUtils.removeSdchEncoding(headers);
-      switchProxyConnectionHeader(headers);
+      // Classify before switchProxyConnectionHeader, so the request counts as a WebSocket handshake
+      // here exactly when it did for the connection pool decision in doReadHTTPInitial. Otherwise a
+      // "Proxy-Connection: Upgrade" header could upgrade a pooled connection shared with others.
       boolean isSwitchingToWebSocketProtocol =
           ProxyUtils.isSwitchingToWebSocketProtocol(httpRequest);
+      switchProxyConnectionHeader(headers);
       stripConnectionTokens(headers);
 
       stripHopByHopHeaders(headers);
