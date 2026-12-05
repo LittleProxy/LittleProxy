@@ -1,5 +1,6 @@
 package org.littleshoot.proxy.impl;
 
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPipeline;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpContentDecompressor;
@@ -52,12 +53,23 @@ final class SelectiveRequestBuffering {
 
   /** Decompresses only the requests that are buffered. */
   final class Decompressor extends HttpContentDecompressor {
+    /** Whether a message was passed through untouched since the last read completion. */
+    private boolean passedThroughSinceReadComplete;
+
     Decompressor() {
       super(false, 0);
     }
 
     @Override
     public boolean acceptInboundMessage(Object msg) throws Exception {
+      boolean accept = accepts(msg);
+      if (!accept) {
+        passedThroughSinceReadComplete = true;
+      }
+      return accept;
+    }
+
+    private boolean accepts(Object msg) throws Exception {
       if (!super.acceptInboundMessage(msg)) {
         return false;
       }
@@ -66,12 +78,33 @@ final class SelectiveRequestBuffering {
       }
       return !(msg instanceof HttpContent) || bufferingCurrentRequest;
     }
+
+    /**
+     * {@link io.netty.handler.codec.http.HttpContentDecoder} requests another read on read
+     * completion unless its {@code decode()} produced output, so that it doesn't stall when
+     * compressed input yields nothing yet. Messages passed through don't go through {@code
+     * decode()}, so without this override every batch of them would trigger a read even while the
+     * proxy has paused reading from the client (backpressure, {@code autoRead == false}). When
+     * something was passed through, downstream handlers received data and drive further reads
+     * themselves.
+     */
+    @Override
+    public void channelReadComplete(ChannelHandlerContext ctx) throws Exception {
+      if (passedThroughSinceReadComplete) {
+        passedThroughSinceReadComplete = false;
+        ctx.fireChannelReadComplete();
+      } else {
+        super.channelReadComplete(ctx);
+      }
+    }
   }
 
   /**
-   * Aggregates only the requests that are buffered. Content of a request that was not accepted is
-   * passed through as well, since {@link io.netty.handler.codec.MessageAggregator} only accepts
-   * content messages while it is aggregating.
+   * Aggregates only the requests that are buffered. The content of an unbuffered request is
+   * rejected explicitly rather than relying on {@link io.netty.handler.codec.MessageAggregator}
+   * only accepting content while aggregating: after an oversized request was rejected with 413 on a
+   * keep-alive connection, the aggregator still considers itself aggregating and would silently
+   * discard the next request's content.
    */
   final class Aggregator extends HttpObjectAggregator {
     Aggregator(int maxContentLength) {
@@ -80,7 +113,7 @@ final class SelectiveRequestBuffering {
 
     @Override
     public boolean acceptInboundMessage(Object msg) throws Exception {
-      if (msg instanceof HttpRequest && !bufferingCurrentRequest) {
+      if (!bufferingCurrentRequest) {
         return false;
       }
       return super.acceptInboundMessage(msg);
