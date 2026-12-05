@@ -647,7 +647,9 @@ public class ProxyUtils {
    */
   public static boolean isSwitchingToWebSocketProtocol(HttpResponse response) {
     return (response.status() == HttpResponseStatus.SWITCHING_PROTOCOLS)
-        && response.headers().contains(HttpHeaderNames.CONNECTION, HttpHeaderNames.UPGRADE, true)
+        && response
+            .headers()
+            .containsValue(HttpHeaderNames.CONNECTION, HttpHeaderNames.UPGRADE, true)
         && response.headers().contains(HttpHeaderNames.UPGRADE, "websocket", true);
   }
 
@@ -659,7 +661,9 @@ public class ProxyUtils {
    * @return true if switching to the WebSocket protocol; false otherwise;
    */
   public static boolean isSwitchingToWebSocketProtocol(HttpRequest request) {
-    return request.headers().contains(HttpHeaderNames.CONNECTION, HttpHeaderNames.UPGRADE, true)
+    return request
+            .headers()
+            .containsValue(HttpHeaderNames.CONNECTION, HttpHeaderNames.UPGRADE, true)
         && request.headers().contains(HttpHeaderNames.UPGRADE, "websocket", true);
   }
 }

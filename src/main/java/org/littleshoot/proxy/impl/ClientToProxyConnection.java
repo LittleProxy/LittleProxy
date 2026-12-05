@@ -1477,9 +1477,19 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       // Remove sdch from encodings we accept since we can't decode it.
       ProxyUtils.removeSdchEncoding(headers);
       switchProxyConnectionHeader(headers);
+      boolean isSwitchingToWebSocketProtocol =
+          ProxyUtils.isSwitchingToWebSocketProtocol(httpRequest);
       stripConnectionTokens(headers);
 
       stripHopByHopHeaders(headers);
+
+      // Upgrade and Connection are hop-by-hop headers, but the origin server only accepts a
+      // WebSocket handshake if both are present. Re-add them after the general stripping (the
+      // response side does the same for the 101 Switching Protocols response).
+      if (isSwitchingToWebSocketProtocol) {
+        headers.set(HttpHeaderNames.UPGRADE, "websocket");
+        headers.set(HttpHeaderNames.CONNECTION, "Upgrade");
+      }
 
       // If we're forwarding to an upstream proxy that requires authentication, add the credentials
       if (shouldPreserveProxyAuthorizationForUpstream()) {
