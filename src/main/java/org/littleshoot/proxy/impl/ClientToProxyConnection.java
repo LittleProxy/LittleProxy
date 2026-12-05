@@ -600,8 +600,17 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
         HttpUtil.setTransferEncodingChunked(httpResponse, true);
       }
 
+      // With MITM, closing the server connection also closes the client connection (see
+      // serverDisconnected), so check this before the Connection header is stripped.
+      boolean closingClientConnection = isMitming() && !HttpUtil.isKeepAlive(httpResponse);
+
       fixHttpVersionHeaderIfNecessary(httpResponse);
       modifyResponseHeadersToReflectProxying(httpResponse);
+
+      if (closingClientConnection) {
+        // Tell the client, so it doesn't send its next request over a connection about to close.
+        HttpUtil.setKeepAlive(httpResponse, false);
+      }
 
       // modifyResponseHeadersToReflectProxying strips hop-by-hop headers (Upgrade, Connection),
       // but a WebSocket upgrade response requires both to be present for the client to switch
