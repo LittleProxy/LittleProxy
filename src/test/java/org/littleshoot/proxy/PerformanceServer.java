@@ -1,11 +1,12 @@
 package org.littleshoot.proxy;
 
+import java.util.List;
 import org.eclipse.jetty.server.Handler;
 import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.server.ServerConnector;
 import org.eclipse.jetty.server.handler.DefaultHandler;
-import org.eclipse.jetty.server.handler.HandlerList;
 import org.eclipse.jetty.server.handler.ResourceHandler;
+import org.eclipse.jetty.util.resource.ResourceFactory;
 
 /** This launches a Jetty-based HTTP server that serves static files from the perfsite folder. */
 public class PerformanceServer {
@@ -16,14 +17,12 @@ public class PerformanceServer {
     server.addConnector(connector);
 
     ResourceHandler resource_handler = new ResourceHandler();
-    resource_handler.setDirectoriesListed(true);
-    resource_handler.setWelcomeFiles(new String[] {"index.html"});
+    resource_handler.setDirAllowed(true);
+    resource_handler.setWelcomeFiles(List.of("index.html"));
+    resource_handler.setBaseResource(
+        ResourceFactory.of(resource_handler).newResource("./performance/site/"));
 
-    resource_handler.setResourceBase("./performance/site/");
-
-    HandlerList handlers = new HandlerList();
-    handlers.setHandlers(new Handler[] {resource_handler, new DefaultHandler()});
-    server.setHandler(handlers);
+    server.setHandler(new Handler.Sequence(resource_handler, new DefaultHandler()));
 
     server.start();
     System.out.println("Started performance file server at port: " + port);
