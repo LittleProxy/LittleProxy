@@ -39,6 +39,8 @@ public class TestUtils {
   public static final RequestConfig REQUEST_TIMEOUT_CONFIG =
       RequestConfig.custom().setConnectTimeout(5000).setSocketTimeout(30_000).build();
 
+  private static final String LOOPBACK = "127.0.0.1";
+
   private TestUtils() {}
 
   /**
@@ -80,13 +82,14 @@ public class TestUtils {
    * handler.
    */
   public static Server startWebServer(boolean enableHttps, String keyStorePath, Handler handler) {
-    final Server httpServer = new Server(0);
+    final Server httpServer = newLoopbackServer();
     httpServer.setHandler(handler);
 
     if (enableHttps) {
       // Add SSL connector
       SelfSignedSslEngineSource contextSource = new SelfSignedSslEngineSource(keyStorePath);
       ServerConnector connector = createServerConnector(contextSource, httpServer);
+      connector.setHost(LOOPBACK);
       connector.setPort(0);
       connector.setIdleTimeout(0);
       httpServer.addConnector(connector);
@@ -99,6 +102,20 @@ public class TestUtils {
     }
 
     return httpServer;
+  }
+
+  /**
+   * Binding to the wildcard address lets the OS hand out a port that another process (e.g. the
+   * IntelliJ built-in server) already listens on at 127.0.0.1 — macOS allows both binds, and
+   * connections to 127.0.0.1 then reach the other process instead of Jetty.
+   */
+  private static Server newLoopbackServer() {
+    Server server = new Server();
+    ServerConnector connector = new ServerConnector(server);
+    connector.setHost(LOOPBACK);
+    connector.setPort(0);
+    server.addConnector(connector);
+    return server;
   }
 
   private static ServerConnector createServerConnector(
@@ -127,7 +144,7 @@ public class TestUtils {
    * @return Instance of Server
    */
   public static Server startWebServerWithResponse(boolean enableHttps, final byte[] content) {
-    final Server httpServer = new Server(0);
+    final Server httpServer = newLoopbackServer();
     httpServer.setHandler(new ReadRequestBodyHandler(content));
 
     if (enableHttps) {
@@ -140,6 +157,7 @@ public class TestUtils {
 
       sslContextFactory.setSslContext(sslContext);
       ServerConnector connector = new ServerConnector(httpServer, sslContextFactory);
+      connector.setHost(LOOPBACK);
       connector.setPort(0);
       connector.setIdleTimeout(0);
       httpServer.addConnector(connector);
