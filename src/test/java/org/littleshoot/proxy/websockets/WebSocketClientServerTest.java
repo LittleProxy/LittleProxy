@@ -8,6 +8,8 @@ import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.littleshoot.proxy.HttpProxyServer;
 import org.littleshoot.proxy.HttpProxyServerBootstrap;
 import org.littleshoot.proxy.extras.TestMitmManager;
@@ -38,9 +40,9 @@ public final class WebSocketClientServerTest {
     }
   }
 
-  private void startProxy(final boolean withSsl) {
+  private void startProxy(final boolean withSsl, final boolean transparent) {
     final HttpProxyServerBootstrap bootstrap =
-        DefaultHttpProxyServer.bootstrap().withTransparent(true).withPort(0);
+        DefaultHttpProxyServer.bootstrap().withTransparent(transparent).withPort(0);
     if (withSsl) {
       bootstrap.withManInTheMiddle(new TestMitmManager());
     }
@@ -61,39 +63,47 @@ public final class WebSocketClientServerTest {
     testIntegration(true);
   }
 
-  @Test
+  @ParameterizedTest(name = "transparent={0}")
+  @ValueSource(booleans = {true, false})
   @Timeout(TEST_TIMEOUT_SECONDS)
-  public void proxiedInsecureConnectionWsScheme() throws Exception {
-    testIntegration(false, true, "ws");
+  public void proxiedInsecureConnectionWsScheme(final boolean transparent) throws Exception {
+    testIntegration(false, true, "ws", transparent);
   }
 
-  @Test
+  @ParameterizedTest(name = "transparent={0}")
+  @ValueSource(booleans = {true, false})
   @Timeout(TEST_TIMEOUT_SECONDS)
-  public void proxiedInsecureConnectionHttpScheme() throws Exception {
-    testIntegration(false, true, "http");
+  public void proxiedInsecureConnectionHttpScheme(final boolean transparent) throws Exception {
+    testIntegration(false, true, "http", transparent);
   }
 
-  @Test
+  @ParameterizedTest(name = "transparent={0}")
+  @ValueSource(booleans = {true, false})
   @Timeout(TEST_TIMEOUT_SECONDS)
-  public void proxiedSecureConnectionWssScheme() throws Exception {
-    testIntegration(true, true, "wss");
+  public void proxiedSecureConnectionWssScheme(final boolean transparent) throws Exception {
+    testIntegration(true, true, "wss", transparent);
   }
 
-  @Test
+  @ParameterizedTest(name = "transparent={0}")
+  @ValueSource(booleans = {true, false})
   @Timeout(TEST_TIMEOUT_SECONDS)
-  public void proxiedSecureConnectionHttpsScheme() throws Exception {
-    testIntegration(true, true, "https");
+  public void proxiedSecureConnectionHttpsScheme(final boolean transparent) throws Exception {
+    testIntegration(true, true, "https", transparent);
   }
 
   private void testIntegration(final boolean withSsl) throws Exception {
-    testIntegration(withSsl, false, withSsl ? "wss" : "ws");
+    testIntegration(withSsl, false, withSsl ? "wss" : "ws", false);
   }
 
-  private void testIntegration(final boolean withSsl, final boolean withProxy, final String scheme)
+  private void testIntegration(
+      final boolean withSsl,
+      final boolean withProxy,
+      final String scheme,
+      final boolean transparent)
       throws Exception {
     final InetSocketAddress serverAddress = server.start(withSsl, CONNECT_TIMEOUT);
     if (withProxy) {
-      startProxy(withSsl);
+      startProxy(withSsl, transparent);
     }
 
     final URI serverUri =
