@@ -48,7 +48,7 @@ final class RequestTimeoutTest {
       DefaultHttpProxyServer.bootstrap()
           .withPort(0)
           .withIdleConnectionTimeout(IDLE_TIMEOUT_SECONDS)
-          .withFiltersSource(new RequestTimeoutFilters())
+          .withFiltersSource(new RequestTimeoutFilters(0))
           .start();
 
   /** Keeps the upstream socket open until the test ends, for the cases where it must not close. */
@@ -189,7 +189,109 @@ final class RequestTimeoutTest {
     }
   }
 
+  /**
+   * A buffered request reaches the filters only once its whole body has arrived. The time the
+   * upload took still counts: here it took longer than the timeout, so the request times out right
+   * away, although the server answers well within the timeout counted from the end of the upload.
+   */
+  @Test
+  void countsUploadTimeOfBufferedRequest() throws IOException {
+    HttpProxyServer bufferingProxy =
+        DefaultHttpProxyServer.bootstrap()
+            .withPort(0)
+            .withIdleConnectionTimeout(IDLE_TIMEOUT_SECONDS)
+            .withFiltersSource(new RequestTimeoutFilters(1024))
+            .start();
+    try {
+      serveOneConnection(
+          (in, out) -> {
+            readHeaders(in);
+            in.readNBytes(10);
+            Thread.sleep(REQUEST_TIMEOUT.toMillis() / 2);
+            write(out, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            awaitTestEnd();
+          });
+
+      try (Socket client = new Socket(UPSTREAM_HOST, bufferingProxy.getListenAddress().getPort())) {
+        client.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
+        write(client.getOutputStream(), requestHead("POST") + "Content-Length: 10\r\n\r\n01234");
+        sleep(REQUEST_TIMEOUT.toMillis() * 2);
+
+        assertThat(sendAndReadHead(client, "56789")).startsWith("HTTP/1.1 504 Gateway Timeout\r\n");
+        assertClosedByProxy(client);
+      }
+    } finally {
+      bufferingProxy.abort();
+    }
+  }
+
+  /**
+   * Each pipelined request has its own timer: reading the second request must not stop the first
+   * one's, and completing the first must not stop the second one's.
+   */
+  @Test
+  void timesOutPipelinedRequestAfterEarlierOneCompleted() throws IOException {
+    serveOneConnection(
+        (in, out) -> {
+          readHeaders(in);
+          readHeaders(in);
+          // answers only the first request
+          write(out, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+          awaitTestEnd();
+        });
+
+    try (Socket client = connectToProxy()) {
+      assertThat(sendAndReadHead(client, get() + get())).startsWith("HTTP/1.1 200 OK\r\n");
+      assertThat(readBody(client, 2)).isEqualTo("ok");
+      // a 504 now would be taken for the response to the second request, but the proxy can't tell
+      // whether the first one's response has been read: it just closes
+      assertClosedByProxy(client);
+    }
+  }
+
+  /**
+   * A client that stopped reading can't hold a timed-out response open: the proxy must close the
+   * connection without waiting for its pending output to drain, which would never happen.
+   */
+  @Test
+  void closesClientThatStoppedReading() throws InterruptedException, IOException {
+    CountDownLatch upstreamClosed = new CountDownLatch(1);
+    serveOneConnection(
+        (in, out) -> {
+          readHeaders(in);
+          write(out, "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n");
+          byte[] chunk = new byte[64 * 1024];
+          try {
+            while (testFinished.getCount() > 0) {
+              out.write(chunk);
+            }
+          } catch (IOException e) {
+            // the proxy closed the server connection, which it only does when the client is closed
+            upstreamClosed.countDown();
+          }
+        });
+
+    try (Socket client = connectToProxy()) {
+      assertThat(sendAndReadHead(client, get())).startsWith("HTTP/1.1 200 OK\r\n");
+      // don't read any further
+      assertThat(upstreamClosed.await(CLIENT_READ_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS))
+          .as("the proxy closed the connections")
+          .isTrue();
+    }
+  }
+
   private final class RequestTimeoutFilters extends HttpFiltersSourceAdapter {
+    private final int requestBufferSize;
+
+    private RequestTimeoutFilters(int requestBufferSize) {
+      this.requestBufferSize = requestBufferSize;
+    }
+
+    @Override
+    public int getMaximumRequestBufferSizeInBytes() {
+      return requestBufferSize;
+    }
+
     @Override
     public HttpFilters filterRequest(HttpRequest originalRequest, ChannelHandlerContext ctx) {
       return new HttpFiltersAdapter(originalRequest, ctx) {

@@ -29,18 +29,35 @@ final class SelectiveRequestBuffering {
   /** Whether the request currently being read is buffered. Only accessed on the event loop. */
   private boolean bufferingCurrentRequest = true;
 
+  /**
+   * When the head of the request currently being read arrived, by {@link System#nanoTime()}. A
+   * buffered request reaches {@link ClientToProxyConnection} only once its whole body has been
+   * received, and this is when that body started.
+   */
+  private volatile long currentRequestStartNanos = System.nanoTime();
+
   SelectiveRequestBuffering(HttpFiltersSource filtersSource) {
     this.filtersSource = filtersSource;
   }
 
-  static void addTo(
+  static SelectiveRequestBuffering addTo(
       ChannelPipeline pipeline, HttpFiltersSource filtersSource, int numberOfBytesToBuffer) {
     SelectiveRequestBuffering buffering = new SelectiveRequestBuffering(filtersSource);
     pipeline.addLast("inflater", buffering.new Decompressor());
     pipeline.addLast("aggregator", buffering.new Aggregator(numberOfBytesToBuffer));
+    return buffering;
+  }
+
+  /**
+   * When the head of the request most recently read arrived, by {@link System#nanoTime()}: before
+   * its body, even if the request was buffered.
+   */
+  long currentRequestStartNanos() {
+    return currentRequestStartNanos;
   }
 
   private boolean decide(HttpRequest request) {
+    currentRequestStartNanos = System.nanoTime();
     try {
       bufferingCurrentRequest = filtersSource.shouldBufferRequest(request);
     } catch (RuntimeException e) {

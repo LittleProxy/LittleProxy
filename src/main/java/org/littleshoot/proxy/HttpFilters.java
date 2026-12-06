@@ -218,6 +218,11 @@ public interface HttpFilters {
    * HttpProxyServerBootstrap#withIdleConnectionTimeout(Duration)}, it is not reset by activity, so
    * a server that keeps sending data slowly cannot hold the request open beyond it.
    *
+   * <p>If the request is buffered (see {@link HttpFiltersSource#shouldBufferRequest(HttpRequest)}),
+   * the filters only exist once its whole body has been received, so the limit cannot interrupt the
+   * upload itself. The time the upload took still counts: if the time is already up, the request
+   * times out right away.
+   *
    * <p>When the time is up:
    *
    * <ul>
@@ -225,8 +230,9 @@ public interface HttpFilters {
    *       #serverToProxyResponseTimedOut()} is called and the client gets a 504 Gateway Timeout
    *       (passed through {@link #proxyToClientResponse(HttpObject)}) with {@code Connection:
    *       close}, then the client connection is closed;
-   *   <li>if the response is already on its way, the client connection is closed, as there is no
-   *       other way to tell the client the response is incomplete.
+   *   <li>otherwise (the response is already on its way, or the client has pipelined another
+   *       request since, so a 504 would answer the wrong one), the client connection is closed at
+   *       once, without waiting for pending output to reach a client that may have stopped reading.
    * </ul>
    *
    * <p>Closing the client connection also closes the server connections it uses, so a late response
