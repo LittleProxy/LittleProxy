@@ -324,6 +324,9 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    * <p>Note - the "server" could be a chained proxy, not the final endpoint for the request.
    */
   private ConnectionState doReadHTTPInitial(HttpRequest httpRequest) {
+    SelectiveRequestBuffering buffering = requestBuffering;
+    long requestStartNanos =
+        buffering == null ? System.nanoTime() : buffering.currentRequestStartNanos();
     unansweredRequests.incrementAndGet();
     // Make a copy of the original request, releasing the copy of the previous one (if any)
     HttpRequest originalRequest = copy(httpRequest);
@@ -334,9 +337,9 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     // should not be filtered), fall back to the default no-op filter source.
     HttpFilters filterInstance = proxyServer.getFiltersSource().filterRequest(originalRequest, ctx);
     currentFilters = requireNonNullElse(filterInstance, NOOP_FILTER);
-    if (!startRequestTimeout(httpRequest, currentFilters.requestTimeout())) {
-      // a buffered request whose upload took up all its time: answer it before the filters can, and
-      // don't forward it to the server
+    if (!startRequestTimeout(httpRequest, currentFilters.requestTimeout(), requestStartNanos)) {
+      // the upload of a buffered request, or creating its filters, took up all its time: answer it
+      // before the filters can, and don't forward it to the server
       requestTimedOut(requireNonNull(latestRequestTimeout));
       return DISCONNECT_REQUESTED;
     }
@@ -869,25 +872,24 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    * responses. Runs on the client's event loop, and so does the timer.
    *
    * <p>The time counts from the arrival of the request head. A buffered request only gets here once
-   * its whole body has been received, and the time that took counts too: if it is already up, the
-   * timer fires right away.
+   * its whole body has been received, and the time that took counts too, as does the time {@link
+   * HttpFiltersSource#filterRequest} took: if it is already up, the timer fires right away.
    *
    * @param request the request, as written to the server and paired with its response
    * @param duration the request's timeout; null, zero or negative means no timeout
-   * @return false if the time is already up (a buffered request whose upload took all of it): the
-   *     timer is then registered as {@link #latestRequestTimeout} but not started, and the caller
-   *     must call {@link #requestTimedOut} itself
+   * @param requestStartNanos when the request head arrived, by {@link System#nanoTime()}
+   * @return false if the time is already up (e.g. a buffered request whose upload took all of it):
+   *     the timer is then registered as {@link #latestRequestTimeout} but not started, and the
+   *     caller must call {@link #requestTimedOut} itself
    */
-  private boolean startRequestTimeout(HttpRequest request, @Nullable Duration duration) {
+  private boolean startRequestTimeout(
+      HttpRequest request, @Nullable Duration duration, long requestStartNanos) {
     latestRequestTimeout = null;
     Channel ch = channel;
     if (duration == null || duration.isZero() || duration.isNegative() || ch == null) {
       return true;
     }
-    SelectiveRequestBuffering buffering = requestBuffering;
-    long elapsedNanos =
-        buffering == null ? 0 : System.nanoTime() - buffering.currentRequestStartNanos();
-    long delayNanos = duration.toNanos() - elapsedNanos;
+    long delayNanos = duration.toNanos() - (System.nanoTime() - requestStartNanos);
 
     RequestTimeout timeout = new RequestTimeout(request, duration);
     requestTimeouts.put(request, timeout);

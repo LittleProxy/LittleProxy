@@ -20,6 +20,7 @@ import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
@@ -46,6 +47,9 @@ final class RequestTimeoutTest {
 
   /** Requests to this path get a timeout much longer than the test. */
   private static final String LONG_TIMEOUT_PATH = "/long";
+
+  /** Creating the filters of requests to this path takes longer than their timeout. */
+  private static final String SLOW_FILTERS_PATH = "/slow-filters";
 
   /** Requests to this path are answered by the filters themselves, 200 OK. */
   private static final String SHORT_CIRCUIT_PATH = "/short-circuit";
@@ -320,6 +324,30 @@ final class RequestTimeoutTest {
   }
 
   /**
+   * Creating the filters of an unbuffered request took up all its time. The time counts from the
+   * request head, so the proxy answers 504 right away instead of forwarding the request: here the
+   * server would answer it at once.
+   */
+  @Test
+  void countsFilterCreationTime() throws IOException {
+    AtomicBoolean serverGotRequest = new AtomicBoolean();
+    serveOneConnection(
+        (in, out) -> {
+          readHeaders(in);
+          serverGotRequest.set(true);
+          write(out, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+          awaitTestEnd();
+        });
+
+    try (Socket client = connectToProxy()) {
+      assertThat(sendAndReadHead(client, get(SLOW_FILTERS_PATH)))
+          .startsWith("HTTP/1.1 504 Gateway Timeout\r\n");
+      assertClosedByProxy(client);
+      assertThat(serverGotRequest).isFalse();
+    }
+  }
+
+  /**
    * The second of two pipelined requests times out first, while neither has been answered: a 504
    * would be taken for the response to the first one, so the proxy just closes.
    */
@@ -379,6 +407,9 @@ final class RequestTimeoutTest {
 
     @Override
     public HttpFilters filterRequest(HttpRequest originalRequest, ChannelHandlerContext ctx) {
+      if (originalRequest.uri().endsWith(SLOW_FILTERS_PATH)) {
+        sleep(REQUEST_TIMEOUT.toMillis() * 2);
+      }
       return new HttpFiltersAdapter(originalRequest, ctx) {
         @Override
         public @Nullable Duration requestTimeout() {
