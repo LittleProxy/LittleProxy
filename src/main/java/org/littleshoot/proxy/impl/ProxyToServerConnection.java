@@ -223,6 +223,13 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   @Nullable private volatile String initialRequestId;
 
   /**
+   * The {@link #initialRequest} whose client gave up on it while this connection was still
+   * connecting for it (see {@link #closeIfStillServing}). A connection flow that ends after that
+   * closes the connection instead of forwarding the request, and doesn't retry.
+   */
+  @Nullable private volatile HttpRequest abandonedInitialRequest;
+
+  /**
    * Seeds the initial request. Package-private so tests can exercise {@link
    * #connectionSucceeded(ClientToProxyConnection, boolean)} without driving a real connection flow.
    */
@@ -503,31 +510,43 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   }
 
   /**
-   * Closes this pooled connection if it is still busy with {@code request}, whose client gave up on
-   * it (its {@link org.littleshoot.proxy.HttpFilters#requestTimeout()} is up). Closing the client
-   * doesn't close a pooled connection: it would stay borrowed until the server finished the
-   * response, or until the idle timeout if the server stalled, and with a per-host limit later
-   * requests would get 502 in the meantime.
+   * Closes this shared pooled connection if it is still serving {@code client}, which gave up on
+   * {@code request} (its {@link org.littleshoot.proxy.HttpFilters#requestTimeout()} is up) and is
+   * closing. Closing the client doesn't close a shared pooled connection: it would stay borrowed
+   * until the server finished the response, or until the idle timeout if the server stalled, and
+   * with a per-host limit later requests would get 502 in the meantime.
    *
-   * <p>The check runs on this connection's event loop, where {@link #markResponseComplete()} hands
-   * the connection back to the pool: if the request is still current there, no other request can
-   * have borrowed the connection. A connection still connecting is left alone: the client's queued
-   * writes are dropped when it closes, and the connection goes back to the pool idle.
+   * <p>The connection serves the client while it connects for the client's request, and from the
+   * client's first request until the response to its last one is complete. Any request of the
+   * client counts, not only {@code request}: the client is closing, so none of them will be
+   * answered. The check runs on this connection's event loop, where {@link #markResponseComplete()}
+   * hands the connection back to the pool: if it still serves the client there, no other client can
+   * have borrowed it.
+   *
+   * <p>A connection still connecting for {@code request} may not even have a channel yet. It is
+   * marked, so that a connection flow ending after this closes the connection instead of forwarding
+   * the request, and doesn't retry.
    *
    * <p>Closes at once rather than with {@link #disconnect()}: a server that stalled may not be
    * reading the request either, and the pending output would never drain.
    */
-  void closeIfStillServing(HttpRequest request) {
+  void closeIfStillServing(ClientToProxyConnection client, HttpRequest request) {
+    if (connectionPool == null) {
+      return;
+    }
+    if (initialRequest == request) {
+      abandonedInitialRequest = request;
+    }
     Channel ch = channel;
-    if (connectionPool == null || ch == null) {
+    if (ch == null) {
       return;
     }
     try {
       ch.eventLoop()
           .execute(
               () -> {
-                if (!isConnecting()
-                    && (currentHttpRequest == request || answeredRequest == request)) {
+                if (currentClientConnectionForRequest == client
+                    && (isConnecting() || hasRequestInFlight())) {
                   LOG.debug("Closing pooled connection abandoned by its client: {}", this);
                   ch.close();
                 }
@@ -535,6 +554,22 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     } catch (RejectedExecutionException e) {
       LOG.debug("Not closing the pooled connection: event loop is shutting down", e);
     }
+  }
+
+  /**
+   * Whether a request was written on this established connection and its response isn't complete
+   * yet.
+   */
+  boolean hasRequestInFlight() {
+    return !isConnecting() && (currentHttpRequest != null || answeredRequest != null);
+  }
+
+  /**
+   * Whether the client of {@link #initialRequest} gave up on it: see {@link #closeIfStillServing}.
+   */
+  private boolean initialRequestAbandoned() {
+    HttpRequest abandoned = abandonedInitialRequest;
+    return abandoned != null && abandoned == initialRequest;
   }
 
   /* *************************************************************************
@@ -1934,6 +1969,11 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    * @return true if we are trying to fall back to another connection
    */
   protected boolean connectionFailed(Throwable cause) throws UnknownHostException {
+    if (initialRequestAbandoned()) {
+      LOG.debug("Not retrying the connection: its client gave up on the request", cause);
+      resetInitialRequest();
+      return false;
+    }
     // unlike a browser, java throws an exception when receiving an unrecognized_name TLS warning,
     // even if the server
     // sends back a valid certificate for the expected host. we can retry the connection without SNI
@@ -2225,6 +2265,11 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     // same
     // lock, so a racing chunk either queues here or is written after the flush below.
     synchronized (connectLock) {
+      if (initialRequestAbandoned()) {
+        LOG.debug("Closing the connection: its client gave up on the request while connecting");
+        failAfterConnectionSucceeded(new Exception("Client gave up on the request"));
+        return;
+      }
       try {
         become(AWAITING_INITIAL);
       } catch (Throwable t) {

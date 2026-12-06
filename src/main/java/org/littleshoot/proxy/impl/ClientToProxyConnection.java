@@ -223,7 +223,11 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     private final Duration duration;
     @Nullable private volatile ScheduledFuture<?> timer;
 
-    /** The pooled server connection the request was written to, if any. */
+    /**
+     * The shared pooled server connection the request was written to, if any. Not a connection this
+     * client tracks in {@link #serverConnectionsByHostAndPort}: {@link #disconnected()} takes care
+     * of those.
+     */
     @Nullable private volatile ProxyToServerConnection pooledServerConnection;
 
     private RequestTimeout(HttpRequest request, Duration duration) {
@@ -521,7 +525,9 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     }
 
     RequestTimeout timeout = latestRequestTimeout;
-    if (timeout != null && usePool) {
+    if (timeout != null
+        && usePool
+        && !serverConnectionsByHostAndPort.containsValue(currentServerConnection)) {
       timeout.pooledServerConnection = currentServerConnection;
     }
 
@@ -963,11 +969,11 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       // the request completed while the timer was firing
       return;
     }
-    // closing the client doesn't close a pooled server connection: it would stay borrowed by the
-    // abandoned request
+    // closing the client doesn't close a shared pooled server connection: it would stay borrowed by
+    // the abandoned request
     ProxyToServerConnection pooled = timeout.pooledServerConnection;
     if (pooled != null) {
-      pooled.closeIfStillServing(timeout.request);
+      pooled.closeIfStillServing(this, timeout.request);
     }
     // currentRequest is cleared once any response starts going to the client
     HttpRequest request = currentRequest.get();
@@ -1125,9 +1131,13 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
         // release them all.
         serverConnection.failPendingWrites(new Exception("Client disconnected"));
       }
-      // Phase 1: release pooled MITM connections back to the pool
+      // Phase 1: release pooled MITM connections back to the pool, unless a response to this client
+      // is still on its way: it would go to the next client to borrow the connection.
       // Phase 2: connections are already in pool after each response, no release needed
-      if (survives) {
+      if (survives && serverConnection.hasRequestInFlight()) {
+        // at once: a server that stalled may not read the pending output either
+        serverConnection.close();
+      } else if (survives) {
         serverConnection.releaseToPool();
       } else {
         serverConnection.disconnect();

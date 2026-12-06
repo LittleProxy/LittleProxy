@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
@@ -421,7 +422,7 @@ final class RequestTimeoutTest {
    * request to the host gets 502.
    */
   @Test
-  void releasesPooledConnectionOfTimedOutRequest() throws IOException {
+  void releasesPooledConnectionOfTimedOutRequest() throws IOException, InterruptedException {
     HttpProxyServer pooledProxy =
         DefaultHttpProxyServer.bootstrap()
             .withPort(0)
@@ -447,6 +448,7 @@ final class RequestTimeoutTest {
         assertThat(sendAndReadHead(client, get())).startsWith("HTTP/1.1 504 Gateway Timeout\r\n");
         assertClosedByProxy(client);
       }
+      TestUtils.awaitEmptyConnectionPool(pooledProxy);
       try (Socket client = new Socket(UPSTREAM_HOST, pooledProxy.getListenAddress().getPort())) {
         client.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
         assertThat(sendAndReadHead(client, get())).startsWith("HTTP/1.1 200 OK\r\n");
@@ -454,6 +456,67 @@ final class RequestTimeoutTest {
       }
     } finally {
       pooledProxy.abort();
+    }
+  }
+
+  /**
+   * The request times out while its pooled connection is still connecting: here a SOCKS5 chained
+   * proxy accepts the connection but never answers. The connection must be closed, not left
+   * borrowed until the connect or idle timeout, and the connection flow must not fall back to the
+   * next chained proxy (a direct connection) and forward the abandoned request after all.
+   */
+  @Test
+  void closesPooledConnectionStillConnectingForTimedOutRequest() throws Exception {
+    AtomicBoolean serverGotRequest = new AtomicBoolean();
+    serveOneConnection(
+        (in, out) -> {
+          readHeaders(in);
+          serverGotRequest.set(true);
+          write(out, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+          awaitTestEnd();
+        });
+    try (ServerSocket socksProxy = new ServerSocket(0, 50, InetAddress.getByName(UPSTREAM_HOST))) {
+      ChainedProxy stalledSocksProxy =
+          new ChainedProxyAdapter() {
+            @Override
+            public InetSocketAddress getChainedProxyAddress() {
+              return new InetSocketAddress(UPSTREAM_HOST, socksProxy.getLocalPort());
+            }
+
+            @Override
+            public ChainedProxyType getChainedProxyType() {
+              return ChainedProxyType.SOCKS5;
+            }
+          };
+      HttpProxyServer pooledProxy =
+          DefaultHttpProxyServer.bootstrap()
+              .withPort(0)
+              .withIdleConnectionTimeout(IDLE_TIMEOUT_SECONDS)
+              .withConnectTimeout(IDLE_TIMEOUT_SECONDS * 1000)
+              .withSharedServerConnectionPool(true)
+              .withMaxConnectionsPerHost(1)
+              .withChainProxyManager(
+                  (request, chainedProxies, clientDetails) -> {
+                    chainedProxies.add(stalledSocksProxy);
+                    chainedProxies.add(ChainedProxyAdapter.FALLBACK_TO_DIRECT_CONNECTION);
+                  })
+              .withFiltersSource(new RequestTimeoutFilters(0))
+              .start();
+      try (Socket client = new Socket(UPSTREAM_HOST, pooledProxy.getListenAddress().getPort())) {
+        client.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
+        write(client.getOutputStream(), get());
+        try (Socket socksConnection = socksProxy.accept()) {
+          socksConnection.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
+
+          assertThat(readHead(client)).startsWith("HTTP/1.1 504 Gateway Timeout\r\n");
+          assertClosedByProxy(client);
+          assertClosedByProxy(socksConnection);
+        }
+        TestUtils.awaitEmptyConnectionPool(pooledProxy);
+        assertThat(serverGotRequest).isFalse();
+      } finally {
+        pooledProxy.abort();
+      }
     }
   }
 
@@ -615,7 +678,11 @@ final class RequestTimeoutTest {
   /** Sends {@code data} to the proxy and returns the head of the next response, body unread. */
   private static String sendAndReadHead(Socket client, String data) throws IOException {
     write(client.getOutputStream(), data);
+    return readHead(client);
+  }
 
+  /** Reads the head of the next response, body unread. */
+  private static String readHead(Socket client) throws IOException {
     StringBuilder head = new StringBuilder();
     InputStream in = client.getInputStream();
     for (int b = in.read(); b >= 0; b = in.read()) {
