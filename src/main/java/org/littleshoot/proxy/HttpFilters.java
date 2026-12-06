@@ -7,6 +7,7 @@ import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.LastHttpContent;
 import java.net.InetSocketAddress;
+import java.time.Duration;
 import java.util.function.Supplier;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
@@ -207,4 +208,48 @@ public interface HttpFilters {
    * @param fromClient true if the frame was sent by the client, false if sent by the server
    */
   default void webSocketFrameReceived(Supplier<byte[]> frameBytes, boolean fromClient) {}
+
+  /**
+   * The maximum time the proxy may spend on this request, or null for no limit (the default).
+   *
+   * <p>The time counts from the moment the proxy reads the request line and headers until the whole
+   * response has been passed on to the client: it includes sending the request body, connecting to
+   * the server, waiting for the response and passing on the response body. Unlike {@link
+   * HttpProxyServerBootstrap#withIdleConnectionTimeout(Duration)}, it is not reset by activity, so
+   * a server that keeps sending data slowly cannot hold the request open beyond it.
+   *
+   * <p>If the request is buffered (see {@link HttpFiltersSource#shouldBufferRequest(HttpRequest)}),
+   * the filters only exist once its whole body has been received, so the limit cannot interrupt the
+   * upload itself. The time the upload took still counts: if the time is already up, the request
+   * times out right away, before {@link #clientToProxyRequest(HttpObject)} sees it, and it is not
+   * forwarded to the server.
+   *
+   * <p>When the time is up:
+   *
+   * <ul>
+   *   <li>if no part of the response has reached the client yet, {@link
+   *       #serverToProxyResponseTimedOut()} is called and the client gets a 504 Gateway Timeout
+   *       (passed through {@link #proxyToClientResponse(HttpObject)}) with {@code Connection:
+   *       close}, then the client connection is closed;
+   *   <li>otherwise (the response is already on its way, or the client has pipelined another
+   *       request since, so a 504 would answer the wrong one), the client connection is closed at
+   *       once, without waiting for pending output to reach a client that may have stopped reading.
+   * </ul>
+   *
+   * <p>Closing the client connection also closes the server connections it uses, so a late response
+   * from the server can never be taken for the response to a later request.
+   *
+   * <p>For a {@code CONNECT} request the time covers establishing the tunnel, until the client gets
+   * {@code 200 Connection established}; it does not limit the tunnel itself. Requests sent through
+   * a MITM'd tunnel get their own filters, and so their own limit. For a WebSocket upgrade, the
+   * time ends when the {@code 101 Switching Protocols} response reaches the client.
+   *
+   * <p>Called once per request, right after the {@link HttpFilters} instance is created by {@link
+   * HttpFiltersSource#filterRequest(HttpRequest, ChannelHandlerContext)}.
+   *
+   * @return the maximum duration of this request; null, zero or negative means no limit
+   */
+  default @Nullable Duration requestTimeout() {
+    return null;
+  }
 }
