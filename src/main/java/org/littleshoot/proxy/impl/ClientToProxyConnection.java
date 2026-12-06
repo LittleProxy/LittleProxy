@@ -784,12 +784,14 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    */
   private void afterAnsweringUnansweredRequest(boolean clientStillSendingBody, boolean keepAlive) {
     if (keepAlive && !clientStillSendingBody) {
-      become(AWAITING_INITIAL);
-    } else {
-      become(DISCONNECT_REQUESTED);
-      if (keepAlive) {
-        disconnect();
-      }
+      // The client sent the whole request, so it is already AWAITING_INITIAL. Leave its state
+      // alone: this runs on the server's event loop, and once the response is written the client
+      // may already be reading its next request, whose state must not be overwritten.
+      return;
+    }
+    become(DISCONNECT_REQUESTED);
+    if (keepAlive) {
+      disconnect();
     }
   }
 
