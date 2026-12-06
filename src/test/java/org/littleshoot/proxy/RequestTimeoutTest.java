@@ -415,6 +415,48 @@ final class RequestTimeoutTest {
     }
   }
 
+  /**
+   * Closing the client doesn't close a pooled server connection: the timed-out request's connection
+   * must be closed explicitly, or it stays borrowed and, with one connection per host, the next
+   * request to the host gets 502.
+   */
+  @Test
+  void releasesPooledConnectionOfTimedOutRequest() throws IOException {
+    HttpProxyServer pooledProxy =
+        DefaultHttpProxyServer.bootstrap()
+            .withPort(0)
+            .withIdleConnectionTimeout(IDLE_TIMEOUT_SECONDS)
+            .withSharedServerConnectionPool(true)
+            .withMaxConnectionsPerHost(1)
+            .withFiltersSource(new RequestTimeoutFilters(0))
+            .start();
+    try {
+      serveConnectionsInOrder(
+          (in, out) -> {
+            readHeaders(in);
+            awaitTestEnd();
+          },
+          (in, out) -> {
+            readHeaders(in);
+            write(out, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            awaitTestEnd();
+          });
+
+      try (Socket client = new Socket(UPSTREAM_HOST, pooledProxy.getListenAddress().getPort())) {
+        client.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
+        assertThat(sendAndReadHead(client, get())).startsWith("HTTP/1.1 504 Gateway Timeout\r\n");
+        assertClosedByProxy(client);
+      }
+      try (Socket client = new Socket(UPSTREAM_HOST, pooledProxy.getListenAddress().getPort())) {
+        client.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
+        assertThat(sendAndReadHead(client, get())).startsWith("HTTP/1.1 200 OK\r\n");
+        assertThat(readBody(client, 2)).isEqualTo("ok");
+      }
+    } finally {
+      pooledProxy.abort();
+    }
+  }
+
   private final class RequestTimeoutFilters extends HttpFiltersSourceAdapter {
     private final int requestBufferSize;
 
@@ -479,6 +521,39 @@ final class RequestTimeoutTest {
             "upstream");
     thread.setDaemon(true);
     thread.start();
+  }
+
+  /**
+   * Accepts one connection per behaviour, in order, and runs each behaviour on its own connection.
+   */
+  private void serveConnectionsInOrder(Upstream... behaviours) {
+    Thread acceptor =
+        new Thread(
+            () -> {
+              for (Upstream behaviour : behaviours) {
+                Socket socket;
+                try {
+                  socket = upstream.accept();
+                } catch (IOException e) {
+                  return;
+                }
+                Thread handler =
+                    new Thread(
+                        () -> {
+                          try (Socket s = socket) {
+                            behaviour.serve(s.getInputStream(), s.getOutputStream());
+                          } catch (IOException | InterruptedException ignored) {
+                            // the test fails on the client side
+                          }
+                        },
+                        "upstream");
+                handler.setDaemon(true);
+                handler.start();
+              }
+            },
+            "upstream-acceptor");
+    acceptor.setDaemon(true);
+    acceptor.start();
   }
 
   /** Keeps the upstream connection open until the test ends. */

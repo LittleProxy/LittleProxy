@@ -502,6 +502,41 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     }
   }
 
+  /**
+   * Closes this pooled connection if it is still busy with {@code request}, whose client gave up on
+   * it (its {@link org.littleshoot.proxy.HttpFilters#requestTimeout()} is up). Closing the client
+   * doesn't close a pooled connection: it would stay borrowed until the server finished the
+   * response, or until the idle timeout if the server stalled, and with a per-host limit later
+   * requests would get 502 in the meantime.
+   *
+   * <p>The check runs on this connection's event loop, where {@link #markResponseComplete()} hands
+   * the connection back to the pool: if the request is still current there, no other request can
+   * have borrowed the connection. A connection still connecting is left alone: the client's queued
+   * writes are dropped when it closes, and the connection goes back to the pool idle.
+   *
+   * <p>Closes at once rather than with {@link #disconnect()}: a server that stalled may not be
+   * reading the request either, and the pending output would never drain.
+   */
+  void closeIfStillServing(HttpRequest request) {
+    Channel ch = channel;
+    if (connectionPool == null || ch == null) {
+      return;
+    }
+    try {
+      ch.eventLoop()
+          .execute(
+              () -> {
+                if (!isConnecting()
+                    && (currentHttpRequest == request || answeredRequest == request)) {
+                  LOG.debug("Closing pooled connection abandoned by its client: {}", this);
+                  ch.close();
+                }
+              });
+    } catch (RejectedExecutionException e) {
+      LOG.debug("Not closing the pooled connection: event loop is shutting down", e);
+    }
+  }
+
   /* *************************************************************************
    * Lifecycle
    **************************************************************************/

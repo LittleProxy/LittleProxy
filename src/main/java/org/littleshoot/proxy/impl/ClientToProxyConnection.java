@@ -223,6 +223,9 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     private final Duration duration;
     @Nullable private volatile ScheduledFuture<?> timer;
 
+    /** The pooled server connection the request was written to, if any. */
+    @Nullable private volatile ProxyToServerConnection pooledServerConnection;
+
     private RequestTimeout(HttpRequest request, Duration duration) {
       this.request = request;
       this.duration = duration;
@@ -515,6 +518,11 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       } else {
         return DISCONNECT_REQUESTED;
       }
+    }
+
+    RequestTimeout timeout = latestRequestTimeout;
+    if (timeout != null && usePool) {
+      timeout.pooledServerConnection = currentServerConnection;
     }
 
     LOG.debug("Writing request to ProxyToServerConnection");
@@ -954,6 +962,12 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     if (!requestTimeouts.remove(timeout.request, timeout)) {
       // the request completed while the timer was firing
       return;
+    }
+    // closing the client doesn't close a pooled server connection: it would stay borrowed by the
+    // abandoned request
+    ProxyToServerConnection pooled = timeout.pooledServerConnection;
+    if (pooled != null) {
+      pooled.closeIfStillServing(timeout.request);
     }
     // currentRequest is cleared once any response starts going to the client
     HttpRequest request = currentRequest.get();
