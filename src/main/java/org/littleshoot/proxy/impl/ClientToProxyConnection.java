@@ -180,7 +180,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    * request aggregation is enabled, the copy holds a pooled buffer and must be released via {@link
    * #resetCurrentRequest()} once the request is done. It is swapped atomically because it is
    * released from both the client event loop ({@code doReadHTTPInitial}, {@code disconnected}) and
-   * the server event loop ({@code respond}, {@code timedOut(ProxyToServerConnection)}).
+   * the server event loop ({@code respond}).
    */
   private final AtomicReference<@Nullable HttpRequest> currentRequest = new AtomicReference<>();
 
@@ -555,8 +555,13 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       HttpResponse currentHttpResponse,
       HttpObject httpObject,
       @Nullable String requestId) {
-    // we are sending a response to the client, so we are done handling this request
-    resetCurrentRequest();
+    // we are sending the response to the client, so we are done handling this request. An interim
+    // response (e.g. 100 Continue) is not the response: the request still waits for its final one,
+    // and must still get a 502 or 504 if the server never sends it.
+    if (currentHttpResponse == null
+        || !ProxyToServerConnection.isInterimResponse(currentHttpResponse)) {
+      resetCurrentRequest();
+    }
 
     httpObject = filters.serverToProxyResponse(httpObject);
     if (httpObject == null) {
@@ -725,17 +730,23 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    * response was cut off in the middle, the only way left to tell the client is to close its
    * connection.
    *
+   * <p>Runs on the client's event loop, see {@link #onClientEventLoop(Runnable)}.
+   *
    * @param responseStarted whether the server had already started sending the response
    */
   void serverClosedBeforeResponseCompleted(
+      ProxyToServerConnection serverConnection, boolean responseStarted) {
+    onClientEventLoop(() -> answerServerClose(serverConnection, responseStarted));
+  }
+
+  private void answerServerClose(
       ProxyToServerConnection serverConnection, boolean responseStarted) {
     if (currentServerConnection != serverConnection || isTunneling()) {
       // not the connection this client is waiting on, or raw bytes for which no HTTP response fits
       return;
     }
     // Keep currentServerConnection as it is: a DISCONNECTED server connection reconnects on its
-    // next write, and clearing it here would make the client's idle timeout treat the client as
-    // idle and close it (e.g. right after a 504 for a server idle timeout, which also ends here).
+    // next write.
     if (responseStarted) {
       LOG.warn("Server closed the connection in the middle of the response, closing the client");
       disconnect();
@@ -748,28 +759,80 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       return;
     }
     LOG.warn("Server closed the connection before responding to {}", request.uri());
-    // if the client is still sending the request body, the rest of it cannot be parsed as a new
-    // request: close the connection after the 502 instead of keeping it alive
     boolean clientStillSendingBody = is(AWAITING_CHUNK);
     boolean keepAlive = writeBadGateway(request);
-    if (keepAlive && !clientStillSendingBody) {
-      become(AWAITING_INITIAL);
-    } else {
-      become(DISCONNECT_REQUESTED);
-      if (keepAlive) {
-        disconnect();
-      }
-    }
+    afterAnsweringUnansweredRequest(clientStillSendingBody, keepAlive);
   }
 
+  /**
+   * Called when the idle timeout fired on {@code serverConnection}. Answers 504 if this client is
+   * waiting for its response. Runs on the client's event loop, see {@link
+   * #onClientEventLoop(Runnable)}.
+   */
   void timedOut(ProxyToServerConnection serverConnection) {
-    if (currentServerConnection == serverConnection
-        && lastReadTime > currentServerConnection.lastReadTime) {
+    onClientEventLoop(() -> answerServerTimeout(serverConnection));
+  }
+
+  private void answerServerTimeout(ProxyToServerConnection serverConnection) {
+    // Only while a request awaits its response. Not by comparing lastReadTime: an interim response
+    // (e.g. 100 Continue) makes the server read in the same millisecond as the client, or later,
+    // without answering the request.
+    if (currentServerConnection == serverConnection && currentRequest.get() != null) {
       // the idle timeout fired on the active server connection. send a timeout response to the
       // client.
       LOG.warn("Server timed out: {}", currentServerConnection);
       currentFilters.serverToProxyResponseTimedOut();
-      writeGatewayTimeout(currentRequest.get());
+      boolean clientStillSendingBody = is(AWAITING_CHUNK);
+      boolean keepAlive = writeGatewayTimeout(currentRequest.get());
+      afterAnsweringUnansweredRequest(clientStillSendingBody, keepAlive);
+    }
+  }
+
+  /**
+   * Runs {@code task}, which answers a request on the server's behalf, on this client's event loop.
+   *
+   * <p>The client's idle timeout runs on that event loop too, and treats the client as idle once
+   * {@link #currentRequest} is cleared. Answering from the server's event loop would clear it
+   * before the response reaches the client channel, so the client's idle timeout could close the
+   * client in between and the response would be lost. This is likely for a 504: both idle timeouts
+   * count from about the moment the request was forwarded, so they fire together. On the client's
+   * event loop, clearing the request and writing the response happen in one step, and the response
+   * write counts as activity for the idle timeout.
+   *
+   * <p>Calls made from one thread run in the order they were made, so a 504 for a server idle
+   * timeout is handled before the server's close that follows it.
+   */
+  private void onClientEventLoop(Runnable task) {
+    Channel ch = channel;
+    if (ch == null || ch.eventLoop().inEventLoop()) {
+      task.run();
+      return;
+    }
+    try {
+      ch.eventLoop().execute(task);
+    } catch (RejectedExecutionException e) {
+      LOG.debug("Not answering on the server's behalf: event loop is shutting down", e);
+    }
+  }
+
+  /**
+   * After the proxy answered, on the server's behalf, a request the server never answered (with a
+   * 502 or 504): wait for the client's next request, unless the client is still sending the body of
+   * this one. The rest of that body cannot be parsed as a new request, so close the connection
+   * after the response instead of keeping it alive.
+   *
+   * @param clientStillSendingBody whether the client was sending the request body when the proxy
+   *     answered
+   * @param keepAlive whether writing the response kept the connection open
+   */
+  private void afterAnsweringUnansweredRequest(boolean clientStillSendingBody, boolean keepAlive) {
+    if (keepAlive && !clientStillSendingBody) {
+      // The client sent the whole request, so it is already AWAITING_INITIAL: nothing to change.
+      return;
+    }
+    become(DISCONNECT_REQUESTED);
+    if (keepAlive) {
+      disconnect();
     }
   }
 
@@ -777,43 +840,36 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
   protected void timedOut() {
     // idle timeout fired on the client channel. if we aren't waiting on a response from a server,
     // hang up
-    //
-    // The original issue: when server.lastReadTime == 0 (server has never read) and
-    // client.lastReadTime > 0, the comparison lastReadTime <= server.lastReadTime evaluates to
-    // FALSE, preventing timeout even when the client IS idle.
-    //
-    // However, we need to be careful not to close when:
-    // 1. A request has been sent but the server hasn't responded yet (normal)
-    // 2. A request was sent, proxy generated 504 (server didn't respond), and we're waiting for
-    //    the next request from client
-    //
-    // We distinguish these by checking if the server connection has an "initialRequest" that has
-    // been written to the server but not yet reset. If initialRequest is not null, a request
-    // has been written and we're waiting for response.
-    boolean requestHasBeenWritten = false;
-    if (currentServerConnection != null) {
-      // Check if a request has been written to the server but not yet completed
-      HttpRequest initialRequest = currentServerConnection.getInitialRequest();
-      requestHasBeenWritten = initialRequest != null;
-    }
-
-    // no request has been transmitted to server
-    if (currentServerConnection == null
-        ||
-        // server has never read anything yet
-        (currentServerConnection.lastReadTime == 0
-            // no initial request has been written to the server
-            && !requestHasBeenWritten
-            // there are no current request from the client
-            && currentRequest.get() == null)
-        ||
-        // The client hasn't sent data as recently as the server
-        // - Both sides are idle (no activity on either end)
-        // - After a response is complete and neither client nor server has sent anything new
-        lastReadTime <= currentServerConnection.lastReadTime) {
+    ProxyToServerConnection serverConnection = currentServerConnection;
+    if (serverConnection == null
+        || isIdleBetweenRequests(serverConnection)
+        // the server has read data as recently as the client: both sides are idle. Not while a
+        // request awaits its response: an interim response (e.g. 100 Continue) makes the server
+        // read recently, or in the same millisecond, without answering it. The server
+        // connection's idle timeout answers 504 instead.
+        || (currentRequest.get() == null && lastReadTime <= serverConnection.lastReadTime)) {
       super.timedOut();
       recordConnectionTimedOut();
     }
+  }
+
+  /**
+   * Whether this HTTP client is between requests: it is not sending a request, and no response to
+   * its last request is still on the way. A stalled request or response is left to the server
+   * connection's own idle timeout, which answers 504 or closes the client.
+   *
+   * <p>Timestamps alone cannot tell this: when the server never answered the last request (it
+   * closed the connection and the client got a 502, or it timed out and the client got a 504), the
+   * client has read more recently than the server forever (#53).
+   */
+  private boolean isIdleBetweenRequests(ProxyToServerConnection serverConnection) {
+    return !isTunneling()
+        // cleared once any response (including a 502 or 504) starts going to the client
+        && currentRequest.get() == null
+        // the client is not in the middle of sending a request body
+        && !is(AWAITING_CHUNK)
+        // the server is not in the middle of sending a response body
+        && !serverConnection.is(AWAITING_CHUNK);
   }
 
   /** On disconnect of the client, disconnect all server connections. */
@@ -1758,7 +1814,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    * @param httpRequest the HttpRequest that is resulting in the Gateway Timeout response
    * @return true if the connection will be kept open, or false if it will be disconnected
    */
-  private void writeGatewayTimeout(HttpRequest httpRequest) {
+  private boolean writeGatewayTimeout(HttpRequest httpRequest) {
     String body = "Gateway Timeout";
     FullHttpResponse response =
         ProxyUtils.createFullHttpResponse(
@@ -1769,7 +1825,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       response.content().clear();
     }
 
-    respondWithShortCircuitResponse(response);
+    return respondWithShortCircuitResponse(response);
   }
 
   /**
