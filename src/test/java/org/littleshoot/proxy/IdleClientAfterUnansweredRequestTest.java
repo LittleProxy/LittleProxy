@@ -3,6 +3,11 @@ package org.littleshoot.proxy;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.handler.codec.http.HttpObject;
+import io.netty.handler.codec.http.HttpRequest;
+import io.netty.handler.codec.http.HttpResponse;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -36,10 +41,15 @@ final class IdleClientAfterUnansweredRequestTest {
 
   private final ServerSocket upstream =
       new ServerSocket(0, 50, InetAddress.getByName(UPSTREAM_HOST));
+
+  /** How long the proxy takes to hand a 504 to the client, see {@link SlowGatewayTimeout}. */
+  private volatile long gatewayTimeoutDelayMillis;
+
   private final HttpProxyServer proxyServer =
       DefaultHttpProxyServer.bootstrap()
           .withPort(0)
           .withIdleConnectionTimeout(IDLE_TIMEOUT_SECONDS)
+          .withFiltersSource(new SlowGatewayTimeout())
           .start();
 
   /** Keeps the upstream socket open until the test ends, for the cases where it must not close. */
@@ -74,6 +84,23 @@ final class IdleClientAfterUnansweredRequestTest {
     try (Socket client = connectToProxy()) {
       assertThat(sendAndReadStatusLine(client, get())).isEqualTo("HTTP/1.1 504 Gateway Timeout");
       assertClosedByProxy(client);
+    }
+  }
+
+  /**
+   * The 504 is answered from the server connection's idle timeout, which fires at about the same
+   * time as the client's: both count from the moment the request was forwarded. The client must not
+   * be closed while the 504 is on its way, after the request was marked as answered. Here the 504
+   * takes longer than the idle timeout to reach the client, so that a client idle timeout in
+   * between always fires.
+   */
+  @Test
+  void keepsClientWhileGatewayTimeoutIsOnItsWay() throws IOException {
+    gatewayTimeoutDelayMillis = IDLE_TIMEOUT_SECONDS * 1500L;
+    serveOneRequest((in, out) -> awaitTestEnd());
+
+    try (Socket client = connectToProxy()) {
+      assertThat(sendAndReadStatusLine(client, get())).isEqualTo("HTTP/1.1 504 Gateway Timeout");
     }
   }
 
@@ -139,6 +166,34 @@ final class IdleClientAfterUnansweredRequestTest {
       assertThat(sendAndReadStatusLine(client, request)).isEqualTo("HTTP/1.1 100 Continue");
       assertThat(sendAndReadStatusLine(client, "0123456789")).isEqualTo("HTTP/1.1 502 Bad Gateway");
       assertClosedByProxy(client);
+    }
+  }
+
+  /**
+   * Delays handing a 504 to the client by {@link #gatewayTimeoutDelayMillis}. The delay runs after
+   * the proxy marked the request as answered, and before the response is written.
+   */
+  private final class SlowGatewayTimeout extends HttpFiltersSourceAdapter {
+    @Override
+    public HttpFilters filterRequest(HttpRequest originalRequest, ChannelHandlerContext ctx) {
+      return new HttpFiltersAdapter(originalRequest, ctx) {
+        @Override
+        public HttpObject proxyToClientResponse(HttpObject httpObject) {
+          if (httpObject instanceof HttpResponse
+              && ((HttpResponse) httpObject).status().equals(HttpResponseStatus.GATEWAY_TIMEOUT)) {
+            sleep(gatewayTimeoutDelayMillis);
+          }
+          return httpObject;
+        }
+      };
+    }
+  }
+
+  private static void sleep(long millis) {
+    try {
+      Thread.sleep(millis);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
     }
   }
 

@@ -180,7 +180,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    * request aggregation is enabled, the copy holds a pooled buffer and must be released via {@link
    * #resetCurrentRequest()} once the request is done. It is swapped atomically because it is
    * released from both the client event loop ({@code doReadHTTPInitial}, {@code disconnected}) and
-   * the server event loop ({@code respond}, {@code timedOut(ProxyToServerConnection)}).
+   * the server event loop ({@code respond}).
    */
   private final AtomicReference<@Nullable HttpRequest> currentRequest = new AtomicReference<>();
 
@@ -730,9 +730,16 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    * response was cut off in the middle, the only way left to tell the client is to close its
    * connection.
    *
+   * <p>Runs on the client's event loop, see {@link #onClientEventLoop(Runnable)}.
+   *
    * @param responseStarted whether the server had already started sending the response
    */
   void serverClosedBeforeResponseCompleted(
+      ProxyToServerConnection serverConnection, boolean responseStarted) {
+    onClientEventLoop(() -> answerServerClose(serverConnection, responseStarted));
+  }
+
+  private void answerServerClose(
       ProxyToServerConnection serverConnection, boolean responseStarted) {
     if (currentServerConnection != serverConnection || isTunneling()) {
       // not the connection this client is waiting on, or raw bytes for which no HTTP response fits
@@ -757,7 +764,16 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     afterAnsweringUnansweredRequest(clientStillSendingBody, keepAlive);
   }
 
+  /**
+   * Called when the idle timeout fired on {@code serverConnection}. Answers 504 if this client is
+   * waiting for its response. Runs on the client's event loop, see {@link
+   * #onClientEventLoop(Runnable)}.
+   */
   void timedOut(ProxyToServerConnection serverConnection) {
+    onClientEventLoop(() -> answerServerTimeout(serverConnection));
+  }
+
+  private void answerServerTimeout(ProxyToServerConnection serverConnection) {
     // Only while a request awaits its response. Not by comparing lastReadTime: an interim response
     // (e.g. 100 Continue) makes the server read in the same millisecond as the client, or later,
     // without answering the request.
@@ -773,6 +789,33 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
   }
 
   /**
+   * Runs {@code task}, which answers a request on the server's behalf, on this client's event loop.
+   *
+   * <p>The client's idle timeout runs on that event loop too, and treats the client as idle once
+   * {@link #currentRequest} is cleared. Answering from the server's event loop would clear it
+   * before the response reaches the client channel, so the client's idle timeout could close the
+   * client in between and the response would be lost. This is likely for a 504: both idle timeouts
+   * count from about the moment the request was forwarded, so they fire together. On the client's
+   * event loop, clearing the request and writing the response happen in one step, and the response
+   * write counts as activity for the idle timeout.
+   *
+   * <p>Calls made from one thread run in the order they were made, so a 504 for a server idle
+   * timeout is handled before the server's close that follows it.
+   */
+  private void onClientEventLoop(Runnable task) {
+    Channel ch = channel;
+    if (ch == null || ch.eventLoop().inEventLoop()) {
+      task.run();
+      return;
+    }
+    try {
+      ch.eventLoop().execute(task);
+    } catch (RejectedExecutionException e) {
+      LOG.debug("Not answering on the server's behalf: event loop is shutting down", e);
+    }
+  }
+
+  /**
    * After the proxy answered, on the server's behalf, a request the server never answered (with a
    * 502 or 504): wait for the client's next request, unless the client is still sending the body of
    * this one. The rest of that body cannot be parsed as a new request, so close the connection
@@ -784,9 +827,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    */
   private void afterAnsweringUnansweredRequest(boolean clientStillSendingBody, boolean keepAlive) {
     if (keepAlive && !clientStillSendingBody) {
-      // The client sent the whole request, so it is already AWAITING_INITIAL. Leave its state
-      // alone: this runs on the server's event loop, and once the response is written the client
-      // may already be reading its next request, whose state must not be overwritten.
+      // The client sent the whole request, so it is already AWAITING_INITIAL: nothing to change.
       return;
     }
     become(DISCONNECT_REQUESTED);
