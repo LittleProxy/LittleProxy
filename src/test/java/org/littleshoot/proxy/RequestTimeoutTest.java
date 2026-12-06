@@ -1,10 +1,15 @@
 package org.littleshoot.proxy;
 
+import static io.netty.handler.codec.http.HttpResponseStatus.OK;
+import static io.netty.handler.codec.http.HttpVersion.HTTP_1_1;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.handler.codec.http.DefaultFullHttpResponse;
+import io.netty.handler.codec.http.HttpObject;
 import io.netty.handler.codec.http.HttpRequest;
+import io.netty.handler.codec.http.HttpResponse;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -38,6 +43,12 @@ final class RequestTimeoutTest {
 
   private final ServerSocket upstream =
       new ServerSocket(0, 50, InetAddress.getByName(UPSTREAM_HOST));
+
+  /** Requests to this path get a timeout much longer than the test. */
+  private static final String LONG_TIMEOUT_PATH = "/long";
+
+  /** Requests to this path are answered by the filters themselves, 200 OK. */
+  private static final String SHORT_CIRCUIT_PATH = "/short-circuit";
 
   /** What the filters return from {@link HttpFilters#requestTimeout()}. */
   @Nullable private volatile Duration requestTimeout = REQUEST_TIMEOUT;
@@ -280,6 +291,80 @@ final class RequestTimeoutTest {
     }
   }
 
+  /**
+   * The upload of a buffered request took up all its time. The proxy must answer 504 before the
+   * filters see the request: here they would answer it themselves, and that answer would complete
+   * the request before a timer could fire.
+   */
+  @Test
+  void answersExpiredBufferedRequestBeforeFilters() throws IOException {
+    HttpProxyServer bufferingProxy =
+        DefaultHttpProxyServer.bootstrap()
+            .withPort(0)
+            .withIdleConnectionTimeout(IDLE_TIMEOUT_SECONDS)
+            .withFiltersSource(new RequestTimeoutFilters(1024))
+            .start();
+    try (Socket client = new Socket(UPSTREAM_HOST, bufferingProxy.getListenAddress().getPort())) {
+      client.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
+      write(
+          client.getOutputStream(),
+          requestHead("POST", SHORT_CIRCUIT_PATH) + "Content-Length: 10\r\n\r\n01234");
+      sleep(REQUEST_TIMEOUT.toMillis() * 2);
+
+      assertThat(sendAndReadHead(client, "56789")).startsWith("HTTP/1.1 504 Gateway Timeout\r\n");
+      assertThat(responseTimedOutCalls).hasValue(1);
+      assertClosedByProxy(client);
+    } finally {
+      bufferingProxy.abort();
+    }
+  }
+
+  /**
+   * The second of two pipelined requests times out first, while neither has been answered: a 504
+   * would be taken for the response to the first one, so the proxy just closes.
+   */
+  @Test
+  void closesInsteadOfAnsweringLaterPipelinedRequestFirst() throws IOException {
+    serveOneConnection(
+        (in, out) -> {
+          readHeaders(in);
+          readHeaders(in);
+          awaitTestEnd();
+        });
+
+    try (Socket client = connectToProxy()) {
+      write(client.getOutputStream(), get(LONG_TIMEOUT_PATH) + get());
+      assertThat(readUntilClosed(client)).isEmpty();
+      assertThat(responseTimedOutCalls).hasValue(0);
+    }
+  }
+
+  /**
+   * A pipelined request times out while the response to the request before it is still on its way:
+   * a 504 would land in the middle of that response, so the proxy just closes.
+   */
+  @Test
+  void closesInsteadOfAnsweringInTheMiddleOfAnEarlierResponse() throws IOException {
+    CountDownLatch firstResponseStarted = new CountDownLatch(1);
+    serveOneConnection(
+        (in, out) -> {
+          readHeaders(in);
+          // only 10 of the 100 announced body bytes
+          write(out, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789");
+          firstResponseStarted.countDown();
+          readHeaders(in);
+          awaitTestEnd();
+        });
+
+    try (Socket client = connectToProxy()) {
+      assertThat(sendAndReadHead(client, get(LONG_TIMEOUT_PATH))).startsWith("HTTP/1.1 200 OK\r\n");
+      write(client.getOutputStream(), get());
+
+      assertThat(readUntilClosed(client)).isEqualTo("0123456789");
+      assertThat(responseTimedOutCalls).hasValue(0);
+    }
+  }
+
   private final class RequestTimeoutFilters extends HttpFiltersSourceAdapter {
     private final int requestBufferSize;
 
@@ -297,7 +382,17 @@ final class RequestTimeoutTest {
       return new HttpFiltersAdapter(originalRequest, ctx) {
         @Override
         public @Nullable Duration requestTimeout() {
-          return requestTimeout;
+          return originalRequest.uri().endsWith(LONG_TIMEOUT_PATH)
+              ? Duration.ofMinutes(1)
+              : requestTimeout;
+        }
+
+        @Override
+        public @Nullable HttpResponse clientToProxyRequest(HttpObject httpObject) {
+          if (originalRequest.uri().endsWith(SHORT_CIRCUIT_PATH)) {
+            return new DefaultFullHttpResponse(HTTP_1_1, OK);
+          }
+          return null;
         }
 
         @Override
@@ -356,13 +451,34 @@ final class RequestTimeoutTest {
 
   /** A keep-alive GET to the upstream through the proxy. */
   private String get() {
-    return requestHead("GET") + "\r\n";
+    return get("/");
+  }
+
+  private String get(String path) {
+    return requestHead("GET", path) + "\r\n";
   }
 
   /** The request line and Host header of a request to the upstream, without the closing CRLF. */
   private String requestHead(String method) {
+    return requestHead(method, "/");
+  }
+
+  private String requestHead(String method, String path) {
     String target = UPSTREAM_HOST + ":" + upstream.getLocalPort();
-    return method + " http://" + target + "/ HTTP/1.1\r\nHost: " + target + "\r\n";
+    return method + " http://" + target + path + " HTTP/1.1\r\nHost: " + target + "\r\n";
+  }
+
+  /** Everything the proxy sends until it closes the connection. */
+  private static String readUntilClosed(Socket client) throws IOException {
+    try {
+      return new String(client.getInputStream().readAllBytes(), US_ASCII);
+    } catch (SocketTimeoutException e) {
+      throw new AssertionError(
+          "the proxy did not close the client connection within "
+              + CLIENT_READ_TIMEOUT_MILLIS
+              + " ms",
+          e);
+    }
   }
 
   /** Sends {@code data} to the proxy and returns the head of the next response, body unread. */

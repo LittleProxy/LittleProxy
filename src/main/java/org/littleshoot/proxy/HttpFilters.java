@@ -221,7 +221,8 @@ public interface HttpFilters {
    * <p>If the request is buffered (see {@link HttpFiltersSource#shouldBufferRequest(HttpRequest)}),
    * the filters only exist once its whole body has been received, so the limit cannot interrupt the
    * upload itself. The time the upload took still counts: if the time is already up, the request
-   * times out right away.
+   * times out right away, before {@link #clientToProxyRequest(HttpObject)} sees it, and it is not
+   * forwarded to the server.
    *
    * <p>When the time is up:
    *
