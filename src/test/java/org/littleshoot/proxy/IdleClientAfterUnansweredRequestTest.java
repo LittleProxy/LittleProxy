@@ -59,7 +59,7 @@ final class IdleClientAfterUnansweredRequestTest {
 
   @Test
   void closesIdleClientAfterBadGatewayForServerClose() throws IOException {
-    serveOneRequest(null, false);
+    serveOneRequest((in, out) -> {});
 
     try (Socket client = connectToProxy()) {
       assertThat(sendAndReadStatusLine(client, get())).isEqualTo("HTTP/1.1 502 Bad Gateway");
@@ -69,7 +69,7 @@ final class IdleClientAfterUnansweredRequestTest {
 
   @Test
   void closesIdleClientAfterGatewayTimeout() throws IOException {
-    serveOneRequest(null, true);
+    serveOneRequest((in, out) -> awaitTestEnd());
 
     try (Socket client = connectToProxy()) {
       assertThat(sendAndReadStatusLine(client, get())).isEqualTo("HTTP/1.1 504 Gateway Timeout");
@@ -79,7 +79,11 @@ final class IdleClientAfterUnansweredRequestTest {
 
   @Test
   void closesIdleClientAfterCompleteResponse() throws IOException {
-    serveOneRequest("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true);
+    serveOneRequest(
+        (in, out) -> {
+          write(out, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+          awaitTestEnd();
+        });
 
     try (Socket client = connectToProxy()) {
       assertThat(sendAndReadStatusLine(client, get())).isEqualTo("HTTP/1.1 200 OK");
@@ -89,7 +93,7 @@ final class IdleClientAfterUnansweredRequestTest {
 
   @Test
   void closesClientAfterGatewayTimeoutInTheMiddleOfTheRequestBody() throws IOException {
-    serveOneRequest(null, true);
+    serveOneRequest((in, out) -> awaitTestEnd());
 
     try (Socket client = connectToProxy()) {
       // only 10 of the 100 announced body bytes: the client is stalled mid-body when the 504 goes
@@ -101,23 +105,60 @@ final class IdleClientAfterUnansweredRequestTest {
   }
 
   /**
-   * Accepts one connection, reads the request headers and writes {@code response} (if any). Then
-   * keeps the connection open until the test ends if {@code keepOpen}, or closes it.
+   * A {@code 100 Continue} does not answer the request: the client still waits for the final
+   * response, so its idle timeout must leave it to the server connection's, which answers 504.
    */
-  private void serveOneRequest(String response, boolean keepOpen) {
+  @Test
+  void respondsGatewayTimeoutAfterContinue() throws IOException {
+    serveOneRequest(
+        (in, out) -> {
+          write(out, "HTTP/1.1 100 Continue\r\n\r\n");
+          awaitTestEnd();
+        });
+
+    try (Socket client = connectToProxy()) {
+      String request = requestHead("POST") + "Expect: 100-continue\r\nContent-Length: 10\r\n\r\n";
+      assertThat(sendAndReadStatusLine(client, request)).isEqualTo("HTTP/1.1 100 Continue");
+      assertThat(sendAndReadStatusLine(client, "0123456789"))
+          .isEqualTo("HTTP/1.1 504 Gateway Timeout");
+      assertClosedByProxy(client);
+    }
+  }
+
+  /** Like #53, but after a {@code 100 Continue}: the client must still learn about the close. */
+  @Test
+  void respondsBadGatewayWhenServerClosesAfterContinue() throws IOException {
+    serveOneRequest(
+        (in, out) -> {
+          write(out, "HTTP/1.1 100 Continue\r\n\r\n");
+          in.readNBytes(10);
+        });
+
+    try (Socket client = connectToProxy()) {
+      String request = requestHead("POST") + "Expect: 100-continue\r\nContent-Length: 10\r\n\r\n";
+      assertThat(sendAndReadStatusLine(client, request)).isEqualTo("HTTP/1.1 100 Continue");
+      assertThat(sendAndReadStatusLine(client, "0123456789")).isEqualTo("HTTP/1.1 502 Bad Gateway");
+      assertClosedByProxy(client);
+    }
+  }
+
+  /** What the upstream server does after reading the request headers. */
+  @FunctionalInterface
+  private interface Upstream {
+    void serve(InputStream in, OutputStream out) throws IOException, InterruptedException;
+  }
+
+  /**
+   * Accepts one connection, reads the request headers and runs {@code upstreamBehaviour}. Closes
+   * the connection when it returns.
+   */
+  private void serveOneRequest(Upstream upstreamBehaviour) {
     Thread thread =
         new Thread(
             () -> {
               try (Socket socket = upstream.accept()) {
                 readHeaders(socket.getInputStream());
-                if (response != null) {
-                  OutputStream out = socket.getOutputStream();
-                  out.write(response.getBytes(US_ASCII));
-                  out.flush();
-                }
-                if (keepOpen) {
-                  testFinished.await(30, TimeUnit.SECONDS);
-                }
+                upstreamBehaviour.serve(socket.getInputStream(), socket.getOutputStream());
               } catch (IOException | InterruptedException ignored) {
                 // the test fails on the client side
               }
@@ -125,6 +166,16 @@ final class IdleClientAfterUnansweredRequestTest {
             "upstream");
     thread.setDaemon(true);
     thread.start();
+  }
+
+  /** Keeps the upstream connection open without answering until the test ends. */
+  private void awaitTestEnd() throws InterruptedException {
+    testFinished.await(30, TimeUnit.SECONDS);
+  }
+
+  private static void write(OutputStream out, String data) throws IOException {
+    out.write(data.getBytes(US_ASCII));
+    out.flush();
   }
 
   private Socket connectToProxy() throws IOException {
@@ -144,17 +195,23 @@ final class IdleClientAfterUnansweredRequestTest {
     return method + " http://" + target + "/ HTTP/1.1\r\nHost: " + target + "\r\n";
   }
 
-  /** Sends {@code request} to the proxy and reads the response status line. */
-  private static String sendAndReadStatusLine(Socket client, String request) throws IOException {
-    client.getOutputStream().write(request.getBytes(US_ASCII));
-    client.getOutputStream().flush();
+  /**
+   * Sends {@code data} to the proxy, reads the head of the next response and returns its status
+   * line. The body, if any, is left unread.
+   */
+  private static String sendAndReadStatusLine(Socket client, String data) throws IOException {
+    write(client.getOutputStream(), data);
 
-    StringBuilder statusLine = new StringBuilder();
+    StringBuilder head = new StringBuilder();
     InputStream in = client.getInputStream();
-    for (int b = in.read(); b >= 0 && b != '\r'; b = in.read()) {
-      statusLine.append((char) b);
+    for (int b = in.read(); b >= 0; b = in.read()) {
+      head.append((char) b);
+      if (head.indexOf("\r\n\r\n") >= 0) {
+        break;
+      }
     }
-    return statusLine.toString();
+    int endOfStatusLine = head.indexOf("\r\n");
+    return endOfStatusLine < 0 ? head.toString() : head.substring(0, endOfStatusLine);
   }
 
   /** Reads (and drops) the rest of the response until the proxy closes the idle connection. */

@@ -660,7 +660,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    * A 1xx response other than {@code 101 Switching Protocols}, which is the final response to its
    * request.
    */
-  private static boolean isInterimResponse(HttpResponse response) {
+  static boolean isInterimResponse(HttpResponse response) {
     int code = response.status().code();
     return code >= 100 && code < 200 && code != HttpResponseStatus.SWITCHING_PROTOCOLS.code();
   }

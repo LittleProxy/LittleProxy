@@ -555,8 +555,13 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       HttpResponse currentHttpResponse,
       HttpObject httpObject,
       @Nullable String requestId) {
-    // we are sending a response to the client, so we are done handling this request
-    resetCurrentRequest();
+    // we are sending the response to the client, so we are done handling this request. An interim
+    // response (e.g. 100 Continue) is not the response: the request still waits for its final one,
+    // and must still get a 502 or 504 if the server never sends it.
+    if (currentHttpResponse == null
+        || !ProxyToServerConnection.isInterimResponse(currentHttpResponse)) {
+      resetCurrentRequest();
+    }
 
     httpObject = filters.serverToProxyResponse(httpObject);
     if (httpObject == null) {
@@ -753,8 +758,10 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
   }
 
   void timedOut(ProxyToServerConnection serverConnection) {
-    if (currentServerConnection == serverConnection
-        && lastReadTime > currentServerConnection.lastReadTime) {
+    // Only while a request awaits its response. Not by comparing lastReadTime: an interim response
+    // (e.g. 100 Continue) makes the server read in the same millisecond as the client, or later,
+    // without answering the request.
+    if (currentServerConnection == serverConnection && currentRequest.get() != null) {
       // the idle timeout fired on the active server connection. send a timeout response to the
       // client.
       LOG.warn("Server timed out: {}", currentServerConnection);
@@ -793,8 +800,11 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     ProxyToServerConnection serverConnection = currentServerConnection;
     if (serverConnection == null
         || isIdleBetweenRequests(serverConnection)
-        // the server has read data as recently as the client: both sides are idle
-        || lastReadTime <= serverConnection.lastReadTime) {
+        // the server has read data as recently as the client: both sides are idle. Not while a
+        // request awaits its response: an interim response (e.g. 100 Continue) makes the server
+        // read recently, or in the same millisecond, without answering it. The server
+        // connection's idle timeout answers 504 instead.
+        || (currentRequest.get() == null && lastReadTime <= serverConnection.lastReadTime)) {
       super.timedOut();
       recordConnectionTimedOut();
     }
