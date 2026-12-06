@@ -51,6 +51,9 @@ final class RequestTimeoutTest {
   /** Creating the filters of requests to this path takes longer than their timeout. */
   private static final String SLOW_FILTERS_PATH = "/slow-filters";
 
+  /** The {@link HttpFilters#serverToProxyResponseTimedOut()} of requests to this path throws. */
+  private static final String THROWING_TIMEOUT_CALLBACK_PATH = "/throwing-timeout-callback";
+
   /** Requests to this path are answered by the filters themselves, 200 OK. */
   private static final String SHORT_CIRCUIT_PATH = "/short-circuit";
 
@@ -324,6 +327,25 @@ final class RequestTimeoutTest {
   }
 
   /**
+   * A filter throws while the proxy answers a timed-out request. The timer swallows the exception,
+   * so the proxy must close the client itself, not leave it open until its idle timeout.
+   */
+  @Test
+  void closesClientWhenTimeoutCallbackThrows() throws IOException {
+    serveOneConnection(
+        (in, out) -> {
+          readHeaders(in);
+          awaitTestEnd();
+        });
+
+    try (Socket client = connectToProxy()) {
+      write(client.getOutputStream(), get(THROWING_TIMEOUT_CALLBACK_PATH));
+      assertThat(readUntilClosed(client)).isEmpty();
+      assertThat(responseTimedOutCalls).hasValue(1);
+    }
+  }
+
+  /**
    * Creating the filters of an unbuffered request took up all its time. The time counts from the
    * request head, so the proxy answers 504 right away instead of forwarding the request: here the
    * server would answer it at once.
@@ -429,6 +451,9 @@ final class RequestTimeoutTest {
         @Override
         public void serverToProxyResponseTimedOut() {
           responseTimedOutCalls.incrementAndGet();
+          if (originalRequest.uri().endsWith(THROWING_TIMEOUT_CALLBACK_PATH)) {
+            throw new IllegalStateException("filter failure in serverToProxyResponseTimedOut");
+          }
         }
       };
     }

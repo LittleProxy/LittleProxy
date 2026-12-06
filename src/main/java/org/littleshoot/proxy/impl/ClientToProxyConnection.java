@@ -972,13 +972,24 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       return;
     }
     LOG.warn("Request timed out after {}: {}", timeout.duration, request.uri());
-    currentFilters.serverToProxyResponseTimedOut();
-    FullHttpResponse response = createGatewayTimeout(request);
-    HttpUtil.setKeepAlive(response, false);
-    become(DISCONNECT_REQUESTED);
-    // closes the client after the response: it restores "Connection: close" even if a filter
-    // removed it
-    respondWithShortCircuitResponse(response);
+    try {
+      currentFilters.serverToProxyResponseTimedOut();
+      FullHttpResponse response = createGatewayTimeout(request);
+      HttpUtil.setKeepAlive(response, false);
+      become(DISCONNECT_REQUESTED);
+      // closes the client after the response: it restores "Connection: close" even if a filter
+      // removed it
+      respondWithShortCircuitResponse(response);
+    } catch (RuntimeException e) {
+      // thrown by a filter. Nobody else would see it: the timer's future swallows it, and the
+      // client
+      // would stay open until its idle timeout
+      LOG.error("Failed to answer timed-out request {}, closing the client", request.uri(), e);
+      Channel ch = channel;
+      if (ch != null) {
+        ch.close();
+      }
+    }
   }
 
   /**
