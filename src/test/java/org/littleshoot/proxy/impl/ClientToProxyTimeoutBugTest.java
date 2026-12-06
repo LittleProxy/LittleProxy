@@ -1,11 +1,9 @@
 package org.littleshoot.proxy.impl;
 
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
 
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelConfig;
-import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.EventLoop;
@@ -15,42 +13,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Unit test for issue #439: ClientToProxyConnection.timedOut() bug.
+ * Unit test for issue #439: ClientToProxyConnection.timedOut() must close an idle client even when
+ * its server connection has never read any data (lastReadTime == 0).
  *
- * <p>The bug: When a server connection has been created but has never read any data (lastReadTime
- * == 0), the idle timeout check incorrectly prevents the client connection from being closed.
- *
- * <p>Original buggy code in ClientToProxyConnection.timedOut():
- *
- * <pre>
- * if (currentServerConnection == null || lastReadTime <= currentServerConnection.lastReadTime) {
- *     super.timedOut();
- * }
- * </pre>
- *
- * <p>When currentServerConnection.lastReadTime == 0 and client.lastReadTime > 0: - Condition:
- * lastReadTime <= 0 evaluates to FALSE - So super.timedOut() is NOT called - BUG: The idle client
- * connection should be closed!
- *
- * <p>The fix adds additional checks to avoid closing when a request is pending:
- *
- * <pre>
- * boolean requestHasBeenWritten = false;
- * if (currentServerConnection != null) {
- *     HttpRequest initialRequest = currentServerConnection.getInitialRequest();
- *     requestHasBeenWritten = initialRequest != null;
- * }
- *
- * if (currentServerConnection == null
- *     || (currentServerConnection.lastReadTime == 0
- *         && !requestHasBeenWritten
- *         && currentRequest == null)
- *     || lastReadTime <= currentServerConnection.lastReadTime) {
- *     super.timedOut();
- * }
- * </pre>
- *
- * <p>This test MUST FAIL with the current buggy code and MUST PASS when the fix is applied.
+ * <p>The original code only closed the client when {@code lastReadTime <=
+ * currentServerConnection.lastReadTime}, which is never true while the server's lastReadTime is 0.
+ * The client is now also closed when it is between requests: no request is awaiting a response, and
+ * neither side is in the middle of a message body (see also #53).
  *
  * @see <a href="https://github.com/LittleProxy/LittleProxy/issues/439">Issue #439</a>
  */
@@ -116,21 +85,8 @@ public class ClientToProxyTimeoutBugTest {
   }
 
   /**
-   * This test directly verifies the bug in ClientToProxyConnection.timedOut().
-   *
-   * <p>Scenario: - Client has read data (lastReadTime > 0) - Server connection exists but has never
-   * read any data (lastReadTime == 0) - No request has been written to the server
-   * (requestHasBeenWritten = false) - No pending request from client (currentRequest = null) - Idle
-   * timeout fires on the client channel
-   *
-   * <p>Expected behavior (with fix): - The condition: server.lastReadTime == 0 &&
-   * !requestHasBeenWritten && currentRequest == null - This evaluates to: true && true && true =
-   * TRUE - So super.timedOut() SHOULD be called to close the idle client connection
-   *
-   * <p>Actual behavior (with bug): - The condition: lastReadTime <= 0 evaluates to FALSE - So
-   * super.timedOut() is NOT called - The idle client connection is NOT closed (BUG!)
-   *
-   * <p>This test MUST FAIL with the current buggy code and MUST PASS when the fix is applied.
+   * The client has read data, the server connection has never read any (lastReadTime == 0) and no
+   * request is pending: the idle client must be closed.
    */
   @Test
   public void testTimedOut_WhenServerNeverRead_ShouldCallSuperTimedOut() throws Exception {
@@ -161,8 +117,7 @@ public class ClientToProxyTimeoutBugTest {
     // Use Mockito spy to verify that super.timedOut() (which calls disconnect()) is called
     ClientToProxyConnection spyConnection = spy(clientToProxyConnection);
 
-    // Stub disconnect to avoid actual channel operations - return a mock future
-    ChannelFuture mockFuture = mock(ChannelFuture.class);
+    // Stub disconnect to avoid actual channel operations
     doReturn(null).when(spyConnection).disconnect();
 
     // Call timedOut() on the spy
@@ -170,30 +125,7 @@ public class ClientToProxyTimeoutBugTest {
     timedOutMethod.setAccessible(true);
     timedOutMethod.invoke(spyConnection);
 
-    // VERIFICATION:
-    // With the FIX: disconnect() SHOULD be called because:
-    //   - server.lastReadTime == 0 && !requestHasBeenWritten && currentRequest == null
-    //   - evaluates to: true && true && true = TRUE
-    //
-    // With the BUG: disconnect() is NOT called because:
-    //   - lastReadTime <= 0 evaluates to FALSE
-    //   - so the whole condition is FALSE
-
-    // This assertion will FAIL with the buggy code because disconnect() is NOT called
-    // when server.lastReadTime == 0 and no request has been sent
-    // With the fix, the condition evaluates to true so disconnect() IS called
-    try {
-      verify(spyConnection, times(1)).disconnect();
-    } catch (AssertionError e) {
-      throw new AssertionError(
-          "BUG DETECTED: super.timedOut() was NOT called when it SHOULD have been!\n"
-              + "When server.lastReadTime == 0 and client.lastReadTime > 0,\n"
-              + "and no request has been sent to the server,\n"
-              + "the idle timeout condition incorrectly evaluates to false.\n"
-              + "The fix should check: server.lastReadTime == 0 && !requestHasBeenWritten && currentRequest == null\n"
-              + "See issue #439",
-          e);
-    }
+    verify(spyConnection, times(1)).disconnect();
   }
 
   /**
@@ -273,50 +205,5 @@ public class ClientToProxyTimeoutBugTest {
     // lastReadTime <= serverLastReadTime evaluates to true (1000 <= 2000)
     // so disconnect() SHOULD be called - this is correct behavior
     verify(spyConnection, times(1)).disconnect();
-  }
-
-  /**
-   * Demonstrates the bug condition logic mathematically.
-   *
-   * <p>This test shows exactly what happens with the buggy condition vs the fixed condition. Note:
-   * The actual fix also checks requestHasBeenWritten and currentRequest, but this test focuses on
-   * the core logic issue.
-   */
-  @Test
-  public void demonstrateBugConditionLogic() {
-    // BUG DEMONSTRATION:
-    // When server.lastReadTime == 0 and client.lastReadTime > 0
-    // and no request has been sent to server
-
-    long clientLastRead = 1000L; // Client has read something
-    long serverLastRead = 0L; // Server has NEVER read (new connection)
-    boolean requestHasBeenWritten = false; // No request sent to server
-    Object currentRequest = null; // No pending request
-
-    // Current buggy condition (simplified):
-    // lastReadTime <= currentServerConnection.lastReadTime
-    boolean buggyCondition = (clientLastRead <= serverLastRead);
-
-    // The buggy condition evaluates to: 1000 <= 0 = FALSE
-    assertThat(buggyCondition).isFalse();
-
-    // This means super.timedOut() is NOT called - BUG!
-    // The client connection should be closed but it's not!
-
-    // Fixed condition (actual fix):
-    // (server.lastReadTime == 0 && !requestHasBeenWritten && currentRequest == null)
-    //     || lastReadTime <= server.lastReadTime
-    boolean fixedCondition =
-        (serverLastRead == 0 && !requestHasBeenWritten && currentRequest == null)
-            || (clientLastRead <= serverLastRead);
-
-    // The fixed condition evaluates to: (true && true && true) || false = TRUE
-    assertThat(fixedCondition).isTrue();
-
-    // This means super.timedOut() IS called - CORRECT!
-
-    // This demonstrates the bug clearly:
-    // - With buggy code: timeout handling is SKIPPED (wrong!)
-    // - With fixed code: timeout handling is EXECUTED (correct!)
   }
 }

@@ -747,18 +747,9 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       return;
     }
     LOG.warn("Server closed the connection before responding to {}", request.uri());
-    // if the client is still sending the request body, the rest of it cannot be parsed as a new
-    // request: close the connection after the 502 instead of keeping it alive
     boolean clientStillSendingBody = is(AWAITING_CHUNK);
     boolean keepAlive = writeBadGateway(request);
-    if (keepAlive && !clientStillSendingBody) {
-      become(AWAITING_INITIAL);
-    } else {
-      become(DISCONNECT_REQUESTED);
-      if (keepAlive) {
-        disconnect();
-      }
-    }
+    afterAnsweringUnansweredRequest(clientStillSendingBody, keepAlive);
   }
 
   void timedOut(ProxyToServerConnection serverConnection) {
@@ -768,7 +759,30 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       // client.
       LOG.warn("Server timed out: {}", currentServerConnection);
       currentFilters.serverToProxyResponseTimedOut();
-      writeGatewayTimeout(currentRequest.get());
+      boolean clientStillSendingBody = is(AWAITING_CHUNK);
+      boolean keepAlive = writeGatewayTimeout(currentRequest.get());
+      afterAnsweringUnansweredRequest(clientStillSendingBody, keepAlive);
+    }
+  }
+
+  /**
+   * After the proxy answered, on the server's behalf, a request the server never answered (with a
+   * 502 or 504): wait for the client's next request, unless the client is still sending the body of
+   * this one. The rest of that body cannot be parsed as a new request, so close the connection
+   * after the response instead of keeping it alive.
+   *
+   * @param clientStillSendingBody whether the client was sending the request body when the proxy
+   *     answered
+   * @param keepAlive whether writing the response kept the connection open
+   */
+  private void afterAnsweringUnansweredRequest(boolean clientStillSendingBody, boolean keepAlive) {
+    if (keepAlive && !clientStillSendingBody) {
+      become(AWAITING_INITIAL);
+    } else {
+      become(DISCONNECT_REQUESTED);
+      if (keepAlive) {
+        disconnect();
+      }
     }
   }
 
@@ -1747,7 +1761,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    * @param httpRequest the HttpRequest that is resulting in the Gateway Timeout response
    * @return true if the connection will be kept open, or false if it will be disconnected
    */
-  private void writeGatewayTimeout(HttpRequest httpRequest) {
+  private boolean writeGatewayTimeout(HttpRequest httpRequest) {
     String body = "Gateway Timeout";
     FullHttpResponse response =
         ProxyUtils.createFullHttpResponse(
@@ -1758,7 +1772,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       response.content().clear();
     }
 
-    respondWithShortCircuitResponse(response);
+    return respondWithShortCircuitResponse(response);
   }
 
   /**

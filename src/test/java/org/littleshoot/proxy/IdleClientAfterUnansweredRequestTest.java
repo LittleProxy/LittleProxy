@@ -16,6 +16,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.littleshoot.proxy.impl.DefaultHttpProxyServer;
+import org.littleshoot.proxy.test.EnableThreadDump;
 
 /**
  * Regression test for #53: after the upstream server failed to answer a request (it closed the
@@ -24,6 +25,7 @@ import org.littleshoot.proxy.impl.DefaultHttpProxyServer;
  * and the client's idle timeout only hung up when the server had read at least as recently.
  */
 @Tag("slow-test")
+@EnableThreadDump
 final class IdleClientAfterUnansweredRequestTest {
 
   private static final String UPSTREAM_HOST = "127.0.0.1";
@@ -48,8 +50,11 @@ final class IdleClientAfterUnansweredRequestTest {
   @AfterEach
   void tearDown() throws IOException {
     testFinished.countDown();
-    proxyServer.abort();
-    upstream.close();
+    try {
+      proxyServer.abort();
+    } finally {
+      upstream.close();
+    }
   }
 
   @Test
@@ -57,7 +62,7 @@ final class IdleClientAfterUnansweredRequestTest {
     serveOneRequest(null, false);
 
     try (Socket client = connectToProxy()) {
-      assertThat(sendRequestAndReadStatusLine(client)).isEqualTo("HTTP/1.1 502 Bad Gateway");
+      assertThat(sendAndReadStatusLine(client, get())).isEqualTo("HTTP/1.1 502 Bad Gateway");
       assertClosedByProxy(client);
     }
   }
@@ -67,7 +72,7 @@ final class IdleClientAfterUnansweredRequestTest {
     serveOneRequest(null, true);
 
     try (Socket client = connectToProxy()) {
-      assertThat(sendRequestAndReadStatusLine(client)).isEqualTo("HTTP/1.1 504 Gateway Timeout");
+      assertThat(sendAndReadStatusLine(client, get())).isEqualTo("HTTP/1.1 504 Gateway Timeout");
       assertClosedByProxy(client);
     }
   }
@@ -77,7 +82,20 @@ final class IdleClientAfterUnansweredRequestTest {
     serveOneRequest("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true);
 
     try (Socket client = connectToProxy()) {
-      assertThat(sendRequestAndReadStatusLine(client)).isEqualTo("HTTP/1.1 200 OK");
+      assertThat(sendAndReadStatusLine(client, get())).isEqualTo("HTTP/1.1 200 OK");
+      assertClosedByProxy(client);
+    }
+  }
+
+  @Test
+  void closesClientAfterGatewayTimeoutInTheMiddleOfTheRequestBody() throws IOException {
+    serveOneRequest(null, true);
+
+    try (Socket client = connectToProxy()) {
+      // only 10 of the 100 announced body bytes: the client is stalled mid-body when the 504 goes
+      // out, and the rest of the body could not be parsed as a new request
+      String request = requestHead("POST") + "Content-Length: 100\r\n\r\n0123456789";
+      assertThat(sendAndReadStatusLine(client, request)).isEqualTo("HTTP/1.1 504 Gateway Timeout");
       assertClosedByProxy(client);
     }
   }
@@ -115,10 +133,19 @@ final class IdleClientAfterUnansweredRequestTest {
     return client;
   }
 
-  /** Sends a keep-alive GET to the upstream through the proxy and reads the response status. */
-  private String sendRequestAndReadStatusLine(Socket client) throws IOException {
+  /** A keep-alive GET to the upstream through the proxy. */
+  private String get() {
+    return requestHead("GET") + "\r\n";
+  }
+
+  /** The request line and Host header of a request to the upstream, without the closing CRLF. */
+  private String requestHead(String method) {
     String target = UPSTREAM_HOST + ":" + upstream.getLocalPort();
-    String request = "GET http://" + target + "/ HTTP/1.1\r\nHost: " + target + "\r\n\r\n";
+    return method + " http://" + target + "/ HTTP/1.1\r\nHost: " + target + "\r\n";
+  }
+
+  /** Sends {@code request} to the proxy and reads the response status line. */
+  private static String sendAndReadStatusLine(Socket client, String request) throws IOException {
     client.getOutputStream().write(request.getBytes(US_ASCII));
     client.getOutputStream().flush();
 
