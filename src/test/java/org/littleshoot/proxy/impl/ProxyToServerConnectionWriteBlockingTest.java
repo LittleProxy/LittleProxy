@@ -520,6 +520,36 @@ final class ProxyToServerConnectionWriteBlockingTest {
     serverChannel.finishAndReleaseAll();
   }
 
+  @Test
+  @DisplayName("a client that borrowed a connection still connecting for another doesn't close it")
+  void borrowerGivingUpLeavesConnectionSetupOfAnotherRequest() throws Exception {
+    ProxyToServerConnection connection = createPooledConnection();
+    EmbeddedChannel serverChannel = attachChannel(connection);
+    connection.become(ConnectionState.CONNECTING);
+    HttpRequest initialRequest = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/");
+    connection.setInitialRequest(initialRequest);
+
+    // A pool that lends connections still connecting hands this one to client B, which then gives
+    // up on its own request.
+    ClientToProxyConnection clientB = mock();
+    clientB.channel = new EmbeddedChannel();
+    when(clientB.getCurrentState()).thenReturn(ConnectionState.AWAITING_INITIAL);
+    connection.setCurrentClientConnectionForRequest(clientB);
+    HttpRequest requestB = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/b");
+    ChannelFuture writeB = connection.write(requestB);
+
+    connection.closeIfStillServing(clientB, requestB);
+    serverChannel.runPendingTasks();
+
+    assertThat(serverChannel.isOpen())
+        .as("the connection is still being set up for the initial request")
+        .isTrue();
+
+    connection.failPendingWrites(null);
+    assertThat(writeB.isDone()).isTrue();
+    serverChannel.finishAndReleaseAll();
+  }
+
   private static EmbeddedChannel attachChannel(ProxyToServerConnection connection)
       throws Exception {
     EmbeddedChannel serverChannel = new EmbeddedChannel();

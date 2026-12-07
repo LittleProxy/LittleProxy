@@ -511,7 +511,12 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
           "Responding to client with short-circuit response from filter: {}",
           proxyToServerFilterResponse);
 
-      if (usePool && currentServerConnection != null) {
+      // A connection this client tracks (shared MITM connections pooled per client session) stays
+      // with it, as after a response from the server, until the client disconnects. Released now,
+      // another client could borrow it while this one still tracks it.
+      if (usePool
+          && currentServerConnection != null
+          && !serverConnectionsByHostAndPort.containsValue(currentServerConnection)) {
         currentServerConnection.setCurrentClientConnectionForRequest(null);
         currentServerConnection.releaseToPool();
       }
@@ -1132,13 +1137,11 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
         serverConnection.failPendingWrites(new Exception("Client disconnected"));
       }
       // Phase 1: release pooled MITM connections back to the pool, unless a response to this client
-      // is still on its way: it would go to the next client to borrow the connection.
+      // is still on its way: it would go to the next client to borrow the connection. No other
+      // client can hold the connection here: it goes back to the pool only now, not after a
+      // response (it is MITM-pooled) nor after a short-circuited request.
       // Phase 2: connections are already in pool after each response, no release needed
-      if (survives && serverConnection.isBorrowedByClientOtherThan(this)) {
-        // already released (e.g. after a filter short-circuited this client's request), and now
-        // serving another client: it's that client's, not this one's, to close or release
-        LOG.debug("Leaving server connection borrowed by another client: {}", serverConnection);
-      } else if (survives && serverConnection.hasRequestInFlightFor(this)) {
+      if (survives && serverConnection.hasRequestInFlightFor(this)) {
         // at once: a server that stalled may not read the pending output either
         serverConnection.close();
       } else if (survives) {

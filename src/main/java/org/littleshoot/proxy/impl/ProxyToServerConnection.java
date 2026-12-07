@@ -529,11 +529,13 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    * with a per-host limit later requests would get 502 in the meantime.
    *
    * <p>The connection serves the client while it connects for the client's request, and from the
-   * client's first request until the response to its last one is complete. Any request of the
-   * client counts, not only {@code request}: the client is closing, so none of them will be
-   * answered. The check runs on this connection's event loop, where {@link #markResponseComplete()}
-   * hands the connection back to the pool: if it still serves the client there, no other client can
-   * have borrowed it.
+   * client's first request until the response to its last one is complete. A client that only
+   * borrowed a connection still connecting for another client's request (a pool may lend one) has
+   * nothing but queued messages on it, which its disconnect drops: the connection is left to that
+   * other request. Any request of the client counts, not only {@code request}: the client is
+   * closing, so none of them will be answered. The check runs on this connection's event loop,
+   * where {@link #markResponseComplete()} hands the connection back to the pool: if it still serves
+   * the client there, no other client can have borrowed it.
    *
    * <p>A connection still connecting for {@code request} may not even have a channel yet. It is
    * marked, so that a connection flow ending after this doesn't forward the request, and closes the
@@ -558,7 +560,9 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       ch.eventLoop()
           .execute(
               () -> {
-                if ((isConnecting() && currentClientConnectionForRequest == client)
+                if ((isConnecting()
+                        && initialRequest == request
+                        && currentClientConnectionForRequest == client)
                     || hasRequestInFlightFor(client)) {
                   LOG.debug("Closing pooled connection abandoned by its client: {}", this);
                   ch.close();
@@ -577,12 +581,6 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     return currentClientConnectionForRequest == client
         && !isConnecting()
         && (currentHttpRequest != null || answeredRequest != null);
-  }
-
-  /** Whether a client other than {@code client} borrowed this pooled connection for its request. */
-  boolean isBorrowedByClientOtherThan(ClientToProxyConnection client) {
-    ClientToProxyConnection current = currentClientConnectionForRequest;
-    return current != null && current != client;
   }
 
   /**
