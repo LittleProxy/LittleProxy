@@ -974,12 +974,21 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       // the request completed while the timer was firing
       return;
     }
-    // closing the client doesn't close a shared pooled server connection: it would stay borrowed by
-    // the abandoned request
-    ProxyToServerConnection pooled = timeout.pooledServerConnection;
-    if (pooled != null) {
-      pooled.closeIfStillServing(this, timeout.request);
+    try {
+      answerTimedOutRequest(timeout);
+    } finally {
+      // Closing the client doesn't close a shared pooled server connection: it would stay borrowed
+      // by the abandoned request. Close it only now that the 504 is on its way: closing a
+      // connection still being set up fails the setup, whose 502 must not overtake the 504.
+      ProxyToServerConnection pooled = timeout.pooledServerConnection;
+      if (pooled != null) {
+        pooled.closeIfStillServing(this, timeout.request);
+      }
     }
+  }
+
+  /** Answers a timed-out request with a 504, or closes the client: see {@link #requestTimedOut}. */
+  private void answerTimedOutRequest(RequestTimeout timeout) {
     // currentRequest is cleared once any response starts going to the client
     HttpRequest request = currentRequest.get();
     if (timeout != latestRequestTimeout
@@ -1233,7 +1242,10 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     serverConnection.disconnect();
     serverConnectionsByHostAndPort.remove(serverConnection.getServerHostAndPort());
 
-    boolean keepAlive = writeBadGateway(initialRequest);
+    // A client that gave up on the request (its timeout is up) got a 504 or was closed instead: a
+    // 502 now could overtake that 504, or follow it on a connection about to close
+    boolean keepAlive =
+        !serverConnection.initialRequestAbandoned() && writeBadGateway(initialRequest);
 
     // the failed server connection is dead: forget it, so the client's idle timeout can close the
     // client (it no longer waits for any server) and the dead connection isn't kept reachable

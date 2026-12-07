@@ -549,8 +549,13 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     if (connectionPool == null) {
       return;
     }
-    if (initialRequest == request) {
-      abandonedInitialRequest = new AbandonedRequest(request, client);
+    // Under connectLock, like the forwarding decision in connectionSucceeded(): marked before that
+    // decision, the request is not forwarded. write() takes the lock on the client's event loop
+    // too.
+    synchronized (connectLock) {
+      if (initialRequest == request) {
+        abandonedInitialRequest = new AbandonedRequest(request, client);
+      }
     }
     Channel ch = channel;
     if (ch == null) {
@@ -605,7 +610,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   /**
    * Whether the client of {@link #initialRequest} gave up on it: see {@link #closeIfStillServing}.
    */
-  private boolean initialRequestAbandoned() {
+  boolean initialRequestAbandoned() {
     AbandonedRequest abandoned = abandonedInitialRequest;
     return abandoned != null && abandoned.request == initialRequest;
   }
@@ -2328,6 +2333,10 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
       if (forwardInitialRequest) {
         LOG.debug("Writing initial request: {}", initialRequest);
+        // A pool may have lent this connection to another client while it was connecting. The
+        // initial request is the flow owner's, so its response must go to the flow owner. Queued
+        // writes keep their own clients: flushPendingWrites() restores each one's.
+        setCurrentClientConnectionForRequest(flowOwner);
         // A pipelined request may have overwritten currentFilters while we were connecting; use
         // the filters that were active for this request.
         if (initialRequestFilters != null) {

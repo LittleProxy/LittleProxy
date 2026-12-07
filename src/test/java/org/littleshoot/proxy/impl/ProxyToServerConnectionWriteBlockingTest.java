@@ -69,6 +69,7 @@ final class ProxyToServerConnectionWriteBlockingTest {
   private final FlowContext flowContext = mock();
   private final FullFlowContext fullFlowContext = mock();
   private final InetSocketAddress hostAddress = new InetSocketAddress("127.0.0.1", 8080);
+  private final ServerConnectionPool pool = mock();
 
   private ProxyToServerConnection createConnection() throws UnknownHostException {
     HostResolver hostResolver = mock();
@@ -444,7 +445,7 @@ final class ProxyToServerConnectionWriteBlockingTest {
     when(clientConnection.flowContextForServerConnection(any())).thenReturn(fullFlowContext);
     return ProxyToServerConnection.createForPool(
         proxyServer,
-        mock(ServerConnectionPool.class),
+        pool,
         clientConnection,
         "localhost:8080",
         null,
@@ -547,6 +548,34 @@ final class ProxyToServerConnectionWriteBlockingTest {
 
     connection.failPendingWrites(null);
     assertThat(writeB.isDone()).isTrue();
+    serverChannel.finishAndReleaseAll();
+  }
+
+  @Test
+  @DisplayName("the initial request is forwarded for its flow owner, not a client that borrowed it")
+  void initialRequestIsForwardedForFlowOwnerAfterBorrow() throws Exception {
+    ProxyToServerConnection connection = createPooledConnection();
+    EmbeddedChannel serverChannel = attachChannel(connection);
+    connection.become(ConnectionState.CONNECTING);
+    HttpRequest initialRequest = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/");
+    connection.setInitialRequest(initialRequest);
+    clientConnection.channel = new EmbeddedChannel();
+    when(clientConnection.getCurrentState()).thenReturn(ConnectionState.AWAITING_INITIAL);
+
+    // A pool that lends connections still connecting hands this one to client B, which gives up on
+    // its own request; the connection stays set up for the initial request.
+    ClientToProxyConnection clientB = mock();
+    clientB.channel = new EmbeddedChannel();
+    when(clientB.getCurrentState()).thenReturn(ConnectionState.AWAITING_INITIAL);
+    connection.setCurrentClientConnectionForRequest(clientB);
+
+    connection.connectionSucceeded(clientConnection, true);
+    serverChannel.runPendingTasks();
+
+    assertThat((Object) serverChannel.readOutbound()).isSameAs(initialRequest);
+    verify(pool)
+        .registerPendingRequest(serverChannel, clientConnection, initialRequest, filters, null);
+    assertThat(connection.getClientConnection()).isSameAs(clientConnection);
     serverChannel.finishAndReleaseAll();
   }
 
