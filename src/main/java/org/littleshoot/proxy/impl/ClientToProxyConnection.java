@@ -2327,6 +2327,19 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     }
   }
 
+  void recordClientMitmHandshakeFailed(
+      ProxyToServerConnection serverConnection, HttpRequest connectRequest, Throwable cause) {
+    LOG.debug("Client failed the MITM TLS handshake for {}", connectRequest.uri(), cause);
+    try {
+      FullFlowContext flowContext = flowContextForServerConnection(serverConnection);
+      for (ActivityTracker tracker : proxyServer.getActivityTrackers()) {
+        tracker.clientMitmHandshakeFailed(flowContext, connectRequest, cause);
+      }
+    } catch (Exception e) {
+      LOG.error("Unable to recordClientMitmHandshakeFailed", e);
+    }
+  }
+
   private void recordClientDisconnected() {
     // Ensure clientConnected was reported before clientDisconnected, even for silent connections
     // (guarded).

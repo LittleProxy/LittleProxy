@@ -2011,16 +2011,21 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
         @Override
         protected Future<?> execute() {
-          return getClientConnection()
+          HttpRequest connectRequest = initialRequest;
+          ClientToProxyConnection clientConnection = getClientConnection();
+          return clientConnection
               .encrypt(
                   proxyServer
                       .getMitmManager()
-                      .clientSslEngineFor(initialRequest, sslEngine.getSession()),
+                      .clientSslEngineFor(connectRequest, sslEngine.getSession()),
                   false)
               .addListener(
                   future -> {
                     if (future.isSuccess()) {
-                      getClientConnection().startMitming(serverHostAndPort);
+                      clientConnection.startMitming(serverHostAndPort);
+                    } else {
+                      clientConnection.recordClientMitmHandshakeFailed(
+                          ProxyToServerConnection.this, connectRequest, future.cause());
                     }
                   });
         }
