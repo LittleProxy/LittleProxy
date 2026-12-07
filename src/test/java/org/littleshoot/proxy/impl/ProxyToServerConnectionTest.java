@@ -329,6 +329,19 @@ final class ProxyToServerConnectionTest {
   }
 
   @Test
+  @DisplayName("a retry starts even if the failed channel already dropped the connection's handler")
+  void retryAfterFailedChannelRemovedTheHandler() throws Exception {
+    ProxyToServerConnection connection = createConnection();
+    EmbeddedChannel failedChannel = new EmbeddedChannel(connection);
+    // as when a channel that failed to connect is deregistered before the failure is handled
+    failedChannel.pipeline().remove(connection);
+
+    connection.resetConnectionForRetry();
+
+    assertThat(failedChannel.isOpen()).isFalse();
+  }
+
+  @Test
   @DisplayName("an upstream close after connecting notifies the client")
   void disconnectedAfterConnectingNotifiesClient() throws Exception {
     ProxyToServerConnection connection = createConnection();

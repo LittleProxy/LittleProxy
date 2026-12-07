@@ -2122,7 +2122,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    * @throws UnknownHostException when {@link #setupConnectionParameters()} is unable to resolve the
    *     hostname
    */
-  private void resetConnectionForRetry() throws UnknownHostException {
+  void resetConnectionForRetry() throws UnknownHostException {
     // Clear cached flow context so that setupConnectionParameters() creates a fresh one
     clientConnection.clearFlowContextForServerConnection(this);
 
@@ -2135,8 +2135,13 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       currentFilters = initialRequestFilters;
     }
 
-    // Remove ourselves as handler on the old context
-    ctx.pipeline().remove(this);
+    // Remove ourselves as handler on the old context. A channel that failed to connect may already
+    // have been deregistered, which removed every handler: removing it again would throw, and the
+    // retry would never start, leaving the client waiting for a response.
+    ChannelPipeline oldPipeline = ctx.pipeline();
+    if (oldPipeline.context(this) != null) {
+      oldPipeline.remove(this);
+    }
     ctx.close();
     ctx = null;
 

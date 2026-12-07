@@ -38,8 +38,9 @@ public class SelfSignedSslEngineSource implements SslEngineSource {
   private static final String PROTOCOL = "TLS";
 
   /**
-   * One lock per key store file, guarding its generation, so that a concurrent caller never loads a
-   * key store that {@code keytool} is still writing. Callers for other files don't wait.
+   * One lock per key store file (by canonical path, so that different spellings of one file share
+   * it), guarding its generation, so that a concurrent caller never loads a key store that {@code
+   * keytool} is still writing. Callers for other files don't wait.
    */
   private static final ConcurrentMap<File, Object> KEY_STORE_GENERATION_LOCKS =
       new ConcurrentHashMap<>();
@@ -185,7 +186,7 @@ public class SelfSignedSslEngineSource implements SslEngineSource {
       File keyStoreLocalFile = new File(keyStoreFile);
       Object generationLock =
           KEY_STORE_GENERATION_LOCKS.computeIfAbsent(
-              keyStoreLocalFile.getAbsoluteFile(), file -> new Object());
+              keyStoreLocalFile.getCanonicalFile(), file -> new Object());
       synchronized (generationLock) {
         if (!keyStoreLocalFile.isFile()) {
           initializeKeyStore(keyStoreLocalFile);
