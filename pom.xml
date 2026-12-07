@@ -37,7 +37,7 @@
         <netty.version>4.2.21.Final</netty.version>
         <selenium.version>4.54.0</selenium.version>
         <slf4j.version>2.0.20</slf4j.version>
-        <ulid.version>5.2.3</ulid.version>
+        <ulid.version>5.2.4</ulid.version>
         <wiremock.version>3.13.2</wiremock.version>
     </properties>
 
