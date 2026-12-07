@@ -69,6 +69,7 @@ import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.handler.traffic.GlobalTrafficShapingHandler;
 import io.netty.resolver.AddressResolverGroup;
 import io.netty.resolver.DefaultAddressResolverGroup;
+import io.netty.util.ReferenceCountUtil;
 import io.netty.util.ReferenceCounted;
 import io.netty.util.concurrent.Future;
 import java.io.IOException;
@@ -2013,21 +2014,34 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
         protected Future<?> execute() {
           HttpRequest connectRequest = initialRequest;
           ClientToProxyConnection clientConnection = getClientConnection();
-          return clientConnection
-              .encrypt(
-                  proxyServer
-                      .getMitmManager()
-                      .clientSslEngineFor(connectRequest, sslEngine.getSession()),
-                  false)
-              .addListener(
-                  future -> {
-                    if (future.isSuccess()) {
-                      clientConnection.startMitming(serverHostAndPort);
-                    } else {
-                      clientConnection.recordClientMitmHandshakeFailed(
-                          ProxyToServerConnection.this, connectRequest, future.cause());
-                    }
-                  });
+          // The flow may fail and release the CONNECT request before the client's handshake
+          // completes, so hold it until the listener has reported the outcome.
+          ReferenceCountUtil.retain(connectRequest);
+          Future<Channel> handshake;
+          try {
+            handshake =
+                clientConnection.encrypt(
+                    proxyServer
+                        .getMitmManager()
+                        .clientSslEngineFor(connectRequest, sslEngine.getSession()),
+                    false);
+          } catch (RuntimeException e) {
+            ReferenceCountUtil.release(connectRequest);
+            throw e;
+          }
+          return handshake.addListener(
+              future -> {
+                try {
+                  if (future.isSuccess()) {
+                    clientConnection.startMitming(serverHostAndPort);
+                  } else {
+                    clientConnection.recordClientMitmHandshakeFailed(
+                        ProxyToServerConnection.this, connectRequest, future.cause());
+                  }
+                } finally {
+                  ReferenceCountUtil.release(connectRequest);
+                }
+              });
         }
       };
 
