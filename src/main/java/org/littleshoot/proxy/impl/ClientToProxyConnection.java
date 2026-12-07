@@ -1134,7 +1134,11 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       // Phase 1: release pooled MITM connections back to the pool, unless a response to this client
       // is still on its way: it would go to the next client to borrow the connection.
       // Phase 2: connections are already in pool after each response, no release needed
-      if (survives && serverConnection.hasRequestInFlight()) {
+      if (survives && serverConnection.isBorrowedByClientOtherThan(this)) {
+        // already released (e.g. after a filter short-circuited this client's request), and now
+        // serving another client: it's that client's, not this one's, to close or release
+        LOG.debug("Leaving server connection borrowed by another client: {}", serverConnection);
+      } else if (survives && serverConnection.hasRequestInFlightFor(this)) {
         // at once: a server that stalled may not read the pending output either
         serverConnection.close();
       } else if (survives) {

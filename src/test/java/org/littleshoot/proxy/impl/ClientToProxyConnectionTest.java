@@ -130,6 +130,64 @@ class ClientToProxyConnectionTest {
   }
 
   @Test
+  @DisplayName("client disconnect closes a shared MITM connection whose response is on its way")
+  void clientDisconnectClosesSharedMitmConnectionWithRequestInFlight() throws Exception {
+    when(proxyServer.isPoolSharedMitmConnections()).thenReturn(true);
+    ClientToProxyConnection client = createConnection();
+    client.channel = new EmbeddedChannel();
+    ProxyToServerConnection shared = createPooledConnection(client);
+    EmbeddedChannel serverChannel = attachChannel(shared);
+    client.trackServerConnection("localhost:8080", shared);
+    shared.setCurrentClientConnectionForRequest(client);
+    shared.write(get("/"));
+
+    client.disconnected();
+    serverChannel.runPendingTasks();
+
+    assertThat(serverChannel.isOpen())
+        .as("released, the connection would hand the response to the next client")
+        .isFalse();
+    serverChannel.finishAndReleaseAll();
+  }
+
+  @Test
+  @DisplayName("client disconnect leaves a shared MITM connection another client borrowed")
+  void clientDisconnectLeavesSharedMitmConnectionBorrowedByAnotherClient() throws Exception {
+    when(proxyServer.isPoolSharedMitmConnections()).thenReturn(true);
+    ClientToProxyConnection clientA = createConnection();
+    clientA.channel = new EmbeddedChannel();
+    ProxyToServerConnection shared = createPooledConnection(clientA);
+    EmbeddedChannel serverChannel = attachChannel(shared);
+    // Client A still tracks the connection, but it was released to the pool (e.g. after a filter
+    // short-circuited A's request), and client B borrowed it.
+    clientA.trackServerConnection("localhost:8080", shared);
+    ClientToProxyConnection clientB = createConnection();
+    clientB.channel = new EmbeddedChannel();
+    shared.setCurrentClientConnectionForRequest(clientB);
+    HttpRequest requestB = get("/");
+    shared.write(requestB);
+
+    clientA.disconnected();
+    serverChannel.runPendingTasks();
+
+    assertThat(serverChannel.isOpen()).as("client B's request must not be cut off").isTrue();
+    assertThat(shared.currentHttpRequest())
+        .as("client B's request must not be dropped by a release to the pool")
+        .isSameAs(requestB);
+    serverChannel.finishAndReleaseAll();
+  }
+
+  private static EmbeddedChannel attachChannel(ProxyToServerConnection connection)
+      throws Exception {
+    EmbeddedChannel serverChannel = new EmbeddedChannel();
+    ChannelHandlerContext ctx = mock();
+    when(ctx.channel()).thenReturn(serverChannel);
+    connection.handlerAdded(ctx);
+    connection.become(ConnectionState.AWAITING_INITIAL);
+    return serverChannel;
+  }
+
+  @Test
   @DisplayName("flow completion resumes both the owning client and the borrowing client")
   void flowCompletionResumesOwningAndBorrowingClient() throws Exception {
     // Client A started the connection flow on its pooled connection.

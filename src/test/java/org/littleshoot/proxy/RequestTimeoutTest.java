@@ -476,6 +476,8 @@ final class RequestTimeoutTest {
           awaitTestEnd();
         });
     try (ServerSocket socksProxy = new ServerSocket(0, 50, InetAddress.getByName(UPSTREAM_HOST))) {
+      // fails the test instead of hanging if the proxy never connects
+      socksProxy.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
       ChainedProxy stalledSocksProxy =
           new ChainedProxyAdapter() {
             @Override
