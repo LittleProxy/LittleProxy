@@ -14,6 +14,7 @@ import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
 import org.apache.http.HttpHost;
 import org.apache.http.auth.AuthScope;
@@ -29,6 +30,8 @@ import org.apache.http.ssl.SSLContextBuilder;
 import org.eclipse.jetty.server.*;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
 import org.littleshoot.proxy.extras.SelfSignedSslEngineSource;
+import org.littleshoot.proxy.impl.DefaultHttpProxyServer;
+import org.littleshoot.proxy.impl.ServerConnectionPool;
 
 public class TestUtils {
 
@@ -40,6 +43,23 @@ public class TestUtils {
       RequestConfig.custom().setConnectTimeout(5000).setSocketTimeout(30_000).build();
 
   private static final String LOOPBACK = "127.0.0.1";
+
+  /**
+   * Waits until the server connection pool of {@code proxy} holds no connection. A pooled
+   * connection leaves the pool only once its channel is inactive, on the connection's event loop,
+   * which can be a little after the client saw the proxy's response.
+   */
+  public static void awaitEmptyConnectionPool(HttpProxyServer proxy) throws InterruptedException {
+    ServerConnectionPool pool =
+        Objects.requireNonNull(((DefaultHttpProxyServer) proxy).getServerConnectionPool());
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (pool.getMetrics().getTotalConnections() > 0) {
+      if (System.nanoTime() > deadline) {
+        throw new AssertionError("the pool still holds connections: " + pool.getMetrics());
+      }
+      Thread.sleep(10);
+    }
+  }
 
   private TestUtils() {}
 

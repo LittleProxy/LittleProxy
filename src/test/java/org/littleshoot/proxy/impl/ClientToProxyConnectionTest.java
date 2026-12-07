@@ -19,6 +19,7 @@ import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.util.ReferenceCounted;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.util.List;
@@ -127,6 +128,59 @@ class ClientToProxyConnectionTest {
 
     shared.failPendingWrites(null);
     contentB.release();
+  }
+
+  @Test
+  @DisplayName("client disconnect closes a shared MITM connection whose response is on its way")
+  void clientDisconnectClosesSharedMitmConnectionWithRequestInFlight() throws Exception {
+    when(proxyServer.isPoolSharedMitmConnections()).thenReturn(true);
+    ClientToProxyConnection client = createConnection();
+    client.channel = new EmbeddedChannel();
+    ProxyToServerConnection shared = createPooledConnection(client);
+    EmbeddedChannel serverChannel = attachChannel(shared);
+    client.trackServerConnection("localhost:8080", shared);
+    shared.setCurrentClientConnectionForRequest(client);
+    shared.write(get("/"));
+
+    client.disconnected();
+    serverChannel.runPendingTasks();
+
+    assertThat(serverChannel.isOpen())
+        .as("released, the connection would hand the response to the next client")
+        .isFalse();
+    serverChannel.finishAndReleaseAll();
+  }
+
+  @Test
+  @DisplayName("a failed connection setup doesn't answer a request its client gave up on")
+  void failedSetupDoesNotAnswerAbandonedRequest() throws Exception {
+    ClientToProxyConnection client = createConnection();
+    EmbeddedChannel clientChannel = new EmbeddedChannel();
+    client.channel = clientChannel;
+    ProxyToServerConnection serverConnection = mock();
+    IOException cause = new IOException("closed by the request timeout");
+    when(serverConnection.getInitialRequest()).thenReturn(get("/"));
+    when(serverConnection.getServerHostAndPort()).thenReturn("localhost:8080");
+    when(serverConnection.connectionFailed(cause)).thenReturn(false);
+    when(serverConnection.initialRequestAbandonedBy(client)).thenReturn(true);
+
+    client.serverConnectionFailed(serverConnection, ConnectionState.CONNECTING, cause);
+    clientChannel.runPendingTasks();
+
+    assertThat(clientChannel.outboundMessages())
+        .as("the client got a 504 or was closed already; a 502 must not follow")
+        .isEmpty();
+    clientChannel.finishAndReleaseAll();
+  }
+
+  private static EmbeddedChannel attachChannel(ProxyToServerConnection connection)
+      throws Exception {
+    EmbeddedChannel serverChannel = new EmbeddedChannel();
+    ChannelHandlerContext ctx = mock();
+    when(ctx.channel()).thenReturn(serverChannel);
+    connection.handlerAdded(ctx);
+    connection.become(ConnectionState.AWAITING_INITIAL);
+    return serverChannel;
   }
 
   @Test

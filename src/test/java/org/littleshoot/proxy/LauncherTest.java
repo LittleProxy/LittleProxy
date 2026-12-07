@@ -4,7 +4,6 @@ import static java.lang.System.nanoTime;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import org.junit.jupiter.api.AfterEach;
@@ -197,12 +196,12 @@ class LauncherTest {
     assertThat(launcher.isRunning()).isTrue();
 
     testThread.interrupt();
-    testThread.join(1000);
+    // stopping the server can take a while on a busy CI machine
+    testThread.join(SECONDS.toMillis(10));
 
-    // Then - thread should terminate
-    waitForServerToStop();
+    // Then - thread should terminate, having stopped the server
+    assertThat(testThread.isAlive()).as("the launcher thread should have terminated").isFalse();
     assertThat(launcher.isRunning()).isFalse();
-    assertSame(Thread.State.TERMINATED, testThread.getState());
   }
 
   /** Test that the start method handles NIC option. */
@@ -536,10 +535,6 @@ class LauncherTest {
 
   private void waitForServerToStart() throws InterruptedException {
     waitForServer(true);
-  }
-
-  private void waitForServerToStop() throws InterruptedException {
-    waitForServer(false);
   }
 
   private void waitForServer(boolean alive) throws InterruptedException {

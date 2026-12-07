@@ -10,10 +10,12 @@ import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.HttpObject;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponse;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
@@ -61,6 +63,9 @@ final class RequestTimeoutTest {
   @Nullable private volatile Duration requestTimeout = REQUEST_TIMEOUT;
 
   private final AtomicInteger responseTimedOutCalls = new AtomicInteger();
+
+  /** Runs in {@link HttpFilters#serverToProxyResponseTimedOut()}, on the client's event loop. */
+  private volatile Runnable onResponseTimedOut = () -> {};
 
   private final HttpProxyServer proxyServer =
       DefaultHttpProxyServer.bootstrap()
@@ -415,6 +420,203 @@ final class RequestTimeoutTest {
     }
   }
 
+  /**
+   * Closing the client doesn't close a pooled server connection: the timed-out request's connection
+   * must be closed explicitly, or it stays borrowed and, with one connection per host, the next
+   * request to the host gets 502.
+   */
+  @Test
+  void releasesPooledConnectionOfTimedOutRequest() throws IOException, InterruptedException {
+    HttpProxyServer pooledProxy =
+        DefaultHttpProxyServer.bootstrap()
+            .withPort(0)
+            .withIdleConnectionTimeout(IDLE_TIMEOUT_SECONDS)
+            .withSharedServerConnectionPool(true)
+            .withMaxConnectionsPerHost(1)
+            .withFiltersSource(new RequestTimeoutFilters(0))
+            .start();
+    try {
+      serveConnectionsInOrder(
+          (in, out) -> {
+            readHeaders(in);
+            awaitTestEnd();
+          },
+          (in, out) -> {
+            readHeaders(in);
+            write(out, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            awaitTestEnd();
+          });
+
+      try (Socket client = new Socket(UPSTREAM_HOST, pooledProxy.getListenAddress().getPort())) {
+        client.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
+        assertThat(sendAndReadHead(client, get())).startsWith("HTTP/1.1 504 Gateway Timeout\r\n");
+        assertClosedByProxy(client);
+      }
+      TestUtils.awaitEmptyConnectionPool(pooledProxy);
+      try (Socket client = new Socket(UPSTREAM_HOST, pooledProxy.getListenAddress().getPort())) {
+        client.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
+        assertThat(sendAndReadHead(client, get())).startsWith("HTTP/1.1 200 OK\r\n");
+        assertThat(readBody(client, 2)).isEqualTo("ok");
+      }
+    } finally {
+      pooledProxy.abort();
+    }
+  }
+
+  /**
+   * The request times out while its pooled connection is still connecting: here a SOCKS5 chained
+   * proxy accepts the connection but never answers. The connection must be closed, not left
+   * borrowed until the connect or idle timeout, and the connection flow must not fall back to the
+   * next chained proxy (a direct connection) and forward the abandoned request after all.
+   */
+  @Test
+  void closesPooledConnectionStillConnectingForTimedOutRequest() throws Exception {
+    AtomicBoolean serverGotRequest = new AtomicBoolean();
+    serveOneConnection(
+        (in, out) -> {
+          readHeaders(in);
+          serverGotRequest.set(true);
+          write(out, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+          awaitTestEnd();
+        });
+    try (ServerSocket socksProxy = new ServerSocket(0, 50, InetAddress.getByName(UPSTREAM_HOST))) {
+      // fails the test instead of hanging if the proxy never connects
+      socksProxy.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
+      ChainedProxy stalledSocksProxy =
+          new ChainedProxyAdapter() {
+            @Override
+            public InetSocketAddress getChainedProxyAddress() {
+              return new InetSocketAddress(UPSTREAM_HOST, socksProxy.getLocalPort());
+            }
+
+            @Override
+            public ChainedProxyType getChainedProxyType() {
+              return ChainedProxyType.SOCKS5;
+            }
+          };
+      HttpProxyServer pooledProxy =
+          DefaultHttpProxyServer.bootstrap()
+              .withPort(0)
+              .withIdleConnectionTimeout(IDLE_TIMEOUT_SECONDS)
+              .withConnectTimeout(IDLE_TIMEOUT_SECONDS * 1000)
+              .withSharedServerConnectionPool(true)
+              .withMaxConnectionsPerHost(1)
+              .withChainProxyManager(
+                  (request, chainedProxies, clientDetails) -> {
+                    chainedProxies.add(stalledSocksProxy);
+                    chainedProxies.add(ChainedProxyAdapter.FALLBACK_TO_DIRECT_CONNECTION);
+                  })
+              .withFiltersSource(new RequestTimeoutFilters(0))
+              .start();
+      try (Socket client = new Socket(UPSTREAM_HOST, pooledProxy.getListenAddress().getPort())) {
+        client.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
+        write(client.getOutputStream(), get());
+        try (Socket socksConnection = socksProxy.accept()) {
+          socksConnection.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
+
+          assertThat(readHead(client)).startsWith("HTTP/1.1 504 Gateway Timeout\r\n");
+          assertClosedByProxy(client);
+          assertClosedByProxy(socksConnection);
+        }
+        TestUtils.awaitEmptyConnectionPool(pooledProxy);
+        assertThat(serverGotRequest).isFalse();
+      } finally {
+        pooledProxy.abort();
+      }
+    }
+  }
+
+  /**
+   * A pooled connection may finish its setup while the timeout callback of its request runs: it
+   * must not forward the request the client is about to get a 504 for. A POST could run twice if
+   * the client retries it.
+   */
+  @Test
+  void doesNotForwardRequestWhoseConnectionCompletesDuringTimeoutCallback() throws Exception {
+    CountDownLatch timeoutCallbackStarted = new CountDownLatch(1);
+    CountDownLatch requestForwarded = new CountDownLatch(1);
+    onResponseTimedOut =
+        () -> {
+          timeoutCallbackStarted.countDown();
+          try {
+            // gives the server's event loop time to finish the setup and forward the request
+            requestForwarded.await(1, TimeUnit.SECONDS);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        };
+    try (ServerSocket socksProxy = new ServerSocket(0, 50, InetAddress.getByName(UPSTREAM_HOST))) {
+      socksProxy.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
+      HttpProxyServer pooledProxy = startPooledProxyChainedTo(socksProxy);
+      try (Socket client = new Socket(UPSTREAM_HOST, pooledProxy.getListenAddress().getPort())) {
+        client.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
+        write(client.getOutputStream(), get());
+        try (Socket socksConnection = socksProxy.accept()) {
+          socksConnection.setSoTimeout(CLIENT_READ_TIMEOUT_MILLIS);
+          assertThat(
+                  timeoutCallbackStarted.await(CLIENT_READ_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS))
+              .isTrue();
+          completeSocks5Handshake(socksConnection);
+          // the request, if forwarded, or the end of the stream once the connection is closed
+          int firstByte = socksConnection.getInputStream().read();
+          if (firstByte >= 0) {
+            requestForwarded.countDown();
+          }
+
+          assertThat(firstByte).as("the timed-out request must not be forwarded").isEqualTo(-1);
+          assertThat(readHead(client)).startsWith("HTTP/1.1 504 Gateway Timeout\r\n");
+          assertClosedByProxy(client);
+        }
+        TestUtils.awaitEmptyConnectionPool(pooledProxy);
+      } finally {
+        pooledProxy.abort();
+      }
+    }
+  }
+
+  /** A proxy with a shared pool, which connects to the upstream through the given SOCKS5 proxy. */
+  private HttpProxyServer startPooledProxyChainedTo(ServerSocket socksProxy) {
+    ChainedProxy chainedSocksProxy =
+        new ChainedProxyAdapter() {
+          @Override
+          public InetSocketAddress getChainedProxyAddress() {
+            return new InetSocketAddress(UPSTREAM_HOST, socksProxy.getLocalPort());
+          }
+
+          @Override
+          public ChainedProxyType getChainedProxyType() {
+            return ChainedProxyType.SOCKS5;
+          }
+        };
+    return DefaultHttpProxyServer.bootstrap()
+        .withPort(0)
+        .withIdleConnectionTimeout(IDLE_TIMEOUT_SECONDS)
+        .withConnectTimeout(IDLE_TIMEOUT_SECONDS * 1000)
+        .withSharedServerConnectionPool(true)
+        .withMaxConnectionsPerHost(1)
+        .withChainProxyManager(
+            (request, chainedProxies, clientDetails) -> chainedProxies.add(chainedSocksProxy))
+        .withFiltersSource(new RequestTimeoutFilters(0))
+        .start();
+  }
+
+  /** Answers a SOCKS5 greeting without authentication and a CONNECT command with success. */
+  private static void completeSocks5Handshake(Socket socksConnection) throws IOException {
+    DataInputStream in = new DataInputStream(socksConnection.getInputStream());
+    OutputStream out = socksConnection.getOutputStream();
+    in.readUnsignedByte(); // version
+    in.readFully(new byte[in.readUnsignedByte()]); // authentication methods
+    out.write(new byte[] {5, 0});
+    out.flush();
+    in.readFully(new byte[3]); // version, command, reserved
+    int addressType = in.readUnsignedByte();
+    int addressLength =
+        addressType == 1 ? 4 : addressType == 4 ? 16 : in.readUnsignedByte(); // IPv4, IPv6, domain
+    in.readFully(new byte[addressLength + 2]); // address and port
+    out.write(new byte[] {5, 0, 0, 1, 0, 0, 0, 0, 0, 0});
+    out.flush();
+  }
+
   private final class RequestTimeoutFilters extends HttpFiltersSourceAdapter {
     private final int requestBufferSize;
 
@@ -451,6 +653,7 @@ final class RequestTimeoutTest {
         @Override
         public void serverToProxyResponseTimedOut() {
           responseTimedOutCalls.incrementAndGet();
+          onResponseTimedOut.run();
           if (originalRequest.uri().endsWith(THROWING_TIMEOUT_CALLBACK_PATH)) {
             throw new IllegalStateException("filter failure in serverToProxyResponseTimedOut");
           }
@@ -479,6 +682,39 @@ final class RequestTimeoutTest {
             "upstream");
     thread.setDaemon(true);
     thread.start();
+  }
+
+  /**
+   * Accepts one connection per behaviour, in order, and runs each behaviour on its own connection.
+   */
+  private void serveConnectionsInOrder(Upstream... behaviours) {
+    Thread acceptor =
+        new Thread(
+            () -> {
+              for (Upstream behaviour : behaviours) {
+                Socket socket;
+                try {
+                  socket = upstream.accept();
+                } catch (IOException e) {
+                  return;
+                }
+                Thread handler =
+                    new Thread(
+                        () -> {
+                          try (Socket s = socket) {
+                            behaviour.serve(s.getInputStream(), s.getOutputStream());
+                          } catch (IOException | InterruptedException ignored) {
+                            // the test fails on the client side
+                          }
+                        },
+                        "upstream");
+                handler.setDaemon(true);
+                handler.start();
+              }
+            },
+            "upstream-acceptor");
+    acceptor.setDaemon(true);
+    acceptor.start();
   }
 
   /** Keeps the upstream connection open until the test ends. */
@@ -540,7 +776,11 @@ final class RequestTimeoutTest {
   /** Sends {@code data} to the proxy and returns the head of the next response, body unread. */
   private static String sendAndReadHead(Socket client, String data) throws IOException {
     write(client.getOutputStream(), data);
+    return readHead(client);
+  }
 
+  /** Reads the head of the next response, body unread. */
+  private static String readHead(Socket client) throws IOException {
     StringBuilder head = new StringBuilder();
     InputStream in = client.getInputStream();
     for (int b = in.read(); b >= 0; b = in.read()) {

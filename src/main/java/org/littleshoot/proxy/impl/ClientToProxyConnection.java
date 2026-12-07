@@ -223,6 +223,13 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     private final Duration duration;
     @Nullable private volatile ScheduledFuture<?> timer;
 
+    /**
+     * The shared pooled server connection the request was written to, if any. Not a connection this
+     * client tracks in {@link #serverConnectionsByHostAndPort}: {@link #disconnected()} takes care
+     * of those.
+     */
+    @Nullable private volatile ProxyToServerConnection pooledServerConnection;
+
     private RequestTimeout(HttpRequest request, Duration duration) {
       this.request = request;
       this.duration = duration;
@@ -504,7 +511,12 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
           "Responding to client with short-circuit response from filter: {}",
           proxyToServerFilterResponse);
 
-      if (usePool && currentServerConnection != null) {
+      // A connection this client tracks (shared MITM connections pooled per client session) stays
+      // with it, as after a response from the server, until the client disconnects. Released now,
+      // another client could borrow it while this one still tracks it.
+      if (usePool
+          && currentServerConnection != null
+          && !serverConnectionsByHostAndPort.containsValue(currentServerConnection)) {
         currentServerConnection.setCurrentClientConnectionForRequest(null);
         currentServerConnection.releaseToPool();
       }
@@ -515,6 +527,13 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       } else {
         return DISCONNECT_REQUESTED;
       }
+    }
+
+    RequestTimeout timeout = latestRequestTimeout;
+    if (timeout != null
+        && usePool
+        && !serverConnectionsByHostAndPort.containsValue(currentServerConnection)) {
+      timeout.pooledServerConnection = currentServerConnection;
     }
 
     LOG.debug("Writing request to ProxyToServerConnection");
@@ -955,6 +974,26 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       // the request completed while the timer was firing
       return;
     }
+    ProxyToServerConnection pooled = timeout.pooledServerConnection;
+    if (pooled != null) {
+      // before the filters' timeout callback: a connection that finishes its setup meanwhile must
+      // not forward the request the client is about to be told timed out
+      pooled.abandonInitialRequest(this, timeout.request);
+    }
+    try {
+      answerTimedOutRequest(timeout);
+    } finally {
+      // Closing the client doesn't close a shared pooled server connection: it would stay borrowed
+      // by the abandoned request. Close it only now that the 504 is on its way: closing a
+      // connection still being set up fails the setup, whose 502 must not overtake the 504.
+      if (pooled != null) {
+        pooled.closeIfStillServing(this, timeout.request);
+      }
+    }
+  }
+
+  /** Answers a timed-out request with a 504, or closes the client: see {@link #requestTimedOut}. */
+  private void answerTimedOutRequest(RequestTimeout timeout) {
     // currentRequest is cleared once any response starts going to the client
     HttpRequest request = currentRequest.get();
     if (timeout != latestRequestTimeout
@@ -1111,9 +1150,15 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
         // release them all.
         serverConnection.failPendingWrites(new Exception("Client disconnected"));
       }
-      // Phase 1: release pooled MITM connections back to the pool
+      // Phase 1: release pooled MITM connections back to the pool, unless a response to this client
+      // is still on its way: it would go to the next client to borrow the connection. No other
+      // client can hold the connection here: it goes back to the pool only now, not after a
+      // response (it is MITM-pooled) nor after a short-circuited request.
       // Phase 2: connections are already in pool after each response, no release needed
-      if (survives) {
+      if (survives && serverConnection.hasRequestInFlightFor(this)) {
+        // at once: a server that stalled may not read the pending output either
+        serverConnection.close();
+      } else if (survives) {
         serverConnection.releaseToPool();
       } else {
         serverConnection.disconnect();
@@ -1202,7 +1247,10 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     serverConnection.disconnect();
     serverConnectionsByHostAndPort.remove(serverConnection.getServerHostAndPort());
 
-    boolean keepAlive = writeBadGateway(initialRequest);
+    // A client that gave up on the request (its timeout is up) got a 504 or was closed instead: a
+    // 502 now could overtake that 504, or follow it on a connection about to close
+    boolean keepAlive =
+        !serverConnection.initialRequestAbandonedBy(this) && writeBadGateway(initialRequest);
 
     // the failed server connection is dead: forget it, so the client's idle timeout can close the
     // client (it no longer waits for any server) and the dead connection isn't kept reachable

@@ -223,6 +223,25 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   @Nullable private volatile String initialRequestId;
 
   /**
+   * The {@link #initialRequest} whose client gave up on it while this connection was still
+   * connecting for it (see {@link #abandonInitialRequest}). A connection flow that ends after that
+   * doesn't forward the request, and closes the connection without retrying unless another client
+   * queued messages on it in the meantime.
+   */
+  @Nullable private volatile AbandonedRequest abandonedInitialRequest;
+
+  /** A request, and the client that gave up on it. */
+  private static final class AbandonedRequest {
+    private final HttpRequest request;
+    private final ClientToProxyConnection client;
+
+    private AbandonedRequest(HttpRequest request, ClientToProxyConnection client) {
+      this.request = request;
+      this.client = client;
+    }
+  }
+
+  /**
    * Seeds the initial request. Package-private so tests can exercise {@link
    * #connectionSucceeded(ClientToProxyConnection, boolean)} without driving a real connection flow.
    */
@@ -500,6 +519,123 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     if (channel != null) {
       channel.close();
     }
+  }
+
+  /**
+   * Closes this shared pooled connection if it is still serving {@code client}, which gave up on
+   * {@code request} (its {@link org.littleshoot.proxy.HttpFilters#requestTimeout()} is up) and is
+   * closing. Closing the client doesn't close a shared pooled connection: it would stay borrowed
+   * until the server finished the response, or until the idle timeout if the server stalled, and
+   * with a per-host limit later requests would get 502 in the meantime.
+   *
+   * <p>The connection serves the client while it connects for the client's request, and from the
+   * client's first request until the response to its last one is complete. A client that only
+   * borrowed a connection still connecting for another client's request (a pool may lend one) has
+   * nothing but queued messages on it, which its disconnect drops: the connection is left to that
+   * other request. Any request of the client counts, not only {@code request}: the client is
+   * closing, so none of them will be answered. The check runs on this connection's event loop,
+   * where {@link #markResponseComplete()} hands the connection back to the pool: if it still serves
+   * the client there, no other client can have borrowed it.
+   *
+   * <p>A connection still connecting for {@code request} may not even have a channel yet: {@link
+   * #abandonInitialRequest} marks it first, so that its connection flow doesn't forward the request
+   * when it ends.
+   *
+   * <p>Closes at once rather than with {@link #disconnect()}: a server that stalled may not be
+   * reading the request either, and the pending output would never drain.
+   */
+  void closeIfStillServing(ClientToProxyConnection client, HttpRequest request) {
+    if (connectionPool == null) {
+      return;
+    }
+    Channel ch = channel;
+    if (ch == null) {
+      return;
+    }
+    try {
+      ch.eventLoop()
+          .execute(
+              () -> {
+                if ((isConnecting()
+                        && initialRequest == request
+                        && currentClientConnectionForRequest == client)
+                    || hasRequestInFlightFor(client)) {
+                  LOG.debug("Closing pooled connection abandoned by its client: {}", this);
+                  ch.close();
+                }
+              });
+    } catch (RejectedExecutionException e) {
+      LOG.debug("Not closing the pooled connection: event loop is shutting down", e);
+    }
+  }
+
+  /**
+   * Marks {@code request}, if this pooled connection is still connecting for it, as given up by
+   * {@code client}: a connection flow ending after this doesn't forward the request, and closes the
+   * connection without retrying, unless another client borrowed it in the meantime and queued
+   * messages on it (see {@link #clientGaveUpOnInitialRequest()}). Call it before anything else that
+   * handles the timed-out request, such as its filters' timeout callback, which may take a while:
+   * the request must not be forwarded after the client was told it timed out.
+   */
+  void abandonInitialRequest(ClientToProxyConnection client, HttpRequest request) {
+    if (connectionPool == null) {
+      return;
+    }
+    // Under connectLock, like the forwarding decision in connectionSucceeded(): marked before that
+    // decision, the request is not forwarded. write() takes the lock on the client's event loop
+    // too.
+    synchronized (connectLock) {
+      if (initialRequest == request) {
+        abandonedInitialRequest = new AbandonedRequest(request, client);
+      }
+    }
+  }
+
+  /**
+   * Whether a request of {@code client} was written on this established connection and its response
+   * isn't complete yet.
+   */
+  boolean hasRequestInFlightFor(ClientToProxyConnection client) {
+    return currentClientConnectionForRequest == client
+        && !isConnecting()
+        && (currentHttpRequest != null || answeredRequest != null);
+  }
+
+  /**
+   * Whether the client of {@link #initialRequest} gave up on it (see {@link
+   * #abandonInitialRequest}) and the connection flow, now ending, has nobody else to serve. Drops
+   * the messages that client queued, in case its disconnect hasn't done so yet. Other clients'
+   * queued messages are kept: a pool may lend a connection that is still connecting.
+   *
+   * @return true if no other client queued messages either: the connection is of no use
+   */
+  private boolean clientGaveUpOnInitialRequest() {
+    AbandonedRequest abandoned = abandonedInitialRequest;
+    if (abandoned == null || abandoned.request != initialRequest) {
+      return false;
+    }
+    failPendingWritesFor(abandoned.client);
+    synchronized (connectLock) {
+      return pendingWrites.isEmpty();
+    }
+  }
+
+  /**
+   * Whether the client of {@link #initialRequest} gave up on it: see {@link
+   * #abandonInitialRequest}.
+   */
+  private boolean initialRequestAbandoned() {
+    AbandonedRequest abandoned = abandonedInitialRequest;
+    return abandoned != null && abandoned.request == initialRequest;
+  }
+
+  /**
+   * Whether {@code client} gave up on {@link #initialRequest}: see {@link #abandonInitialRequest}.
+   * Another client that borrowed this connection still gets its own answer.
+   */
+  boolean initialRequestAbandonedBy(ClientToProxyConnection client) {
+    AbandonedRequest abandoned = abandonedInitialRequest;
+    return abandoned != null && abandoned.request == initialRequest && abandoned.client == client;
   }
 
   /* *************************************************************************
@@ -1899,6 +2035,11 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    * @return true if we are trying to fall back to another connection
    */
   protected boolean connectionFailed(Throwable cause) throws UnknownHostException {
+    if (clientGaveUpOnInitialRequest()) {
+      LOG.debug("Not retrying the connection: its client gave up on the request", cause);
+      resetInitialRequest();
+      return false;
+    }
     // unlike a browser, java throws an exception when receiving an unrecognized_name TLS warning,
     // even if the server
     // sends back a valid certificate for the expected host. we can retry the connection without SNI
@@ -1981,7 +2122,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    * @throws UnknownHostException when {@link #setupConnectionParameters()} is unable to resolve the
    *     hostname
    */
-  private void resetConnectionForRetry() throws UnknownHostException {
+  void resetConnectionForRetry() throws UnknownHostException {
     // Clear cached flow context so that setupConnectionParameters() creates a fresh one
     clientConnection.clearFlowContextForServerConnection(this);
 
@@ -1994,8 +2135,13 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       currentFilters = initialRequestFilters;
     }
 
-    // Remove ourselves as handler on the old context
-    ctx.pipeline().remove(this);
+    // Remove ourselves as handler on the old context. A channel that failed to connect may already
+    // have been deregistered, which removed every handler: removing it again would throw, and the
+    // retry would never start, leaving the client waiting for a response.
+    ChannelPipeline oldPipeline = ctx.pipeline();
+    if (oldPipeline.context(this) != null) {
+      oldPipeline.remove(this);
+    }
     ctx.close();
     ctx = null;
 
@@ -2190,6 +2336,16 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     // same
     // lock, so a racing chunk either queues here or is written after the flush below.
     synchronized (connectLock) {
+      boolean forwardInitialRequest = shouldForwardInitialRequest;
+      if (initialRequestAbandoned()) {
+        if (clientGaveUpOnInitialRequest()) {
+          LOG.debug("Closing the connection: its client gave up on the request while connecting");
+          failAfterConnectionSucceeded(new Exception("Client gave up on the request"));
+          return;
+        }
+        // another client borrowed the connection while it was connecting: serve that one
+        forwardInitialRequest = false;
+      }
       try {
         become(AWAITING_INITIAL);
       } catch (Throwable t) {
@@ -2203,8 +2359,12 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
         return;
       }
 
-      if (shouldForwardInitialRequest) {
+      if (forwardInitialRequest) {
         LOG.debug("Writing initial request: {}", initialRequest);
+        // A pool may have lent this connection to another client while it was connecting. The
+        // initial request is the flow owner's, so its response must go to the flow owner. Queued
+        // writes keep their own clients: flushPendingWrites() restores each one's.
+        setCurrentClientConnectionForRequest(flowOwner);
         // A pipelined request may have overwritten currentFilters while we were connecting; use
         // the filters that were active for this request.
         if (initialRequestFilters != null) {

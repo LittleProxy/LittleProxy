@@ -69,6 +69,7 @@ final class ProxyToServerConnectionWriteBlockingTest {
   private final FlowContext flowContext = mock();
   private final FullFlowContext fullFlowContext = mock();
   private final InetSocketAddress hostAddress = new InetSocketAddress("127.0.0.1", 8080);
+  private final ServerConnectionPool pool = mock();
 
   private ProxyToServerConnection createConnection() throws UnknownHostException {
     HostResolver hostResolver = mock();
@@ -444,13 +445,168 @@ final class ProxyToServerConnectionWriteBlockingTest {
     when(clientConnection.flowContextForServerConnection(any())).thenReturn(fullFlowContext);
     return ProxyToServerConnection.createForPool(
         proxyServer,
-        mock(ServerConnectionPool.class),
+        pool,
         clientConnection,
         "localhost:8080",
         null,
         filters,
         mock(HttpRequest.class),
         trafficHandler);
+  }
+
+  @Test
+  @DisplayName(
+      "an abandoned initial request is dropped, but another client's queued write is still sent")
+  void abandonedInitialRequestIsDroppedButBorrowersWriteIsSent() throws Exception {
+    ProxyToServerConnection connection = createPooledConnection();
+    EmbeddedChannel serverChannel = attachChannel(connection);
+    connection.become(ConnectionState.CONNECTING);
+    HttpRequest initialRequest =
+        new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/upload");
+    connection.setInitialRequest(initialRequest);
+    clientConnection.channel = new EmbeddedChannel();
+    when(clientConnection.getCurrentState()).thenReturn(ConnectionState.AWAITING_INITIAL);
+    connection.setCurrentClientConnectionForRequest(clientConnection);
+    DefaultHttpContent chunk = new DefaultHttpContent(Unpooled.buffer(1).writeByte(1));
+    ChannelFuture chunkWrite = connection.write(chunk);
+
+    // A pool that lends connections still connecting hands this one to client B.
+    ClientToProxyConnection clientB = mock();
+    clientB.channel = new EmbeddedChannel();
+    when(clientB.getCurrentState()).thenReturn(ConnectionState.AWAITING_INITIAL);
+    connection.setCurrentClientConnectionForRequest(clientB);
+    DefaultHttpContent contentB = new DefaultHttpContent(Unpooled.buffer(1).writeByte(2));
+    ChannelFuture writeB = connection.write(contentB);
+
+    connection.abandonInitialRequest(clientConnection, initialRequest);
+    connection.closeIfStillServing(clientConnection, initialRequest);
+    serverChannel.runPendingTasks();
+    assertThat(serverChannel.isOpen()).as("the connection now serves client B").isTrue();
+
+    connection.connectionSucceeded(clientConnection, true);
+    serverChannel.runPendingTasks();
+
+    assertThat(chunkWrite.isDone()).isTrue();
+    assertThat(chunkWrite.isSuccess()).isFalse();
+    assertThat(chunk.refCnt()).as("the retained reference must be released").isEqualTo(1);
+    assertThat(writeB.isSuccess()).isTrue();
+    assertThat((Object) serverChannel.readOutbound()).isSameAs(contentB);
+    assertThat((Object) serverChannel.readOutbound()).isNull();
+    assertThat(serverChannel.isOpen()).isTrue();
+
+    chunk.release();
+    contentB.release();
+    contentB.release();
+    serverChannel.finishAndReleaseAll();
+  }
+
+  @Test
+  @DisplayName("only the client that gave up on the initial request counts as having abandoned it")
+  void initialRequestIsAbandonedOnlyByItsClient() throws Exception {
+    ProxyToServerConnection connection = createPooledConnection();
+    connection.become(ConnectionState.CONNECTING);
+    HttpRequest initialRequest =
+        new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/slow");
+    connection.setInitialRequest(initialRequest);
+    ClientToProxyConnection clientB = mock();
+
+    connection.abandonInitialRequest(clientConnection, initialRequest);
+
+    assertThat(connection.initialRequestAbandonedBy(clientConnection)).isTrue();
+    assertThat(connection.initialRequestAbandonedBy(clientB))
+        .as("a client that borrowed the connection still gets its own 502")
+        .isFalse();
+  }
+
+  @Test
+  @DisplayName(
+      "a connection abandoned before its channel existed closes instead of forwarding the request")
+  void connectionAbandonedBeforeItsChannelExistedClosesOnSuccess() throws Exception {
+    ProxyToServerConnection connection = createPooledConnection();
+    connection.become(ConnectionState.CONNECTING);
+    HttpRequest initialRequest =
+        new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/slow");
+    connection.setInitialRequest(initialRequest);
+    connection.setCurrentClientConnectionForRequest(clientConnection);
+
+    connection.abandonInitialRequest(clientConnection, initialRequest);
+    connection.closeIfStillServing(clientConnection, initialRequest);
+    EmbeddedChannel serverChannel = attachChannel(connection);
+    connection.connectionSucceeded(clientConnection, true);
+    serverChannel.runPendingTasks();
+
+    // disconnect() flushes an empty buffer before it closes; the request must not be there
+    assertThat(serverChannel.outboundMessages()).doesNotContain(initialRequest);
+    assertThat(serverChannel.isOpen()).isFalse();
+    serverChannel.finishAndReleaseAll();
+  }
+
+  @Test
+  @DisplayName("a client that borrowed a connection still connecting for another doesn't close it")
+  void borrowerGivingUpLeavesConnectionSetupOfAnotherRequest() throws Exception {
+    ProxyToServerConnection connection = createPooledConnection();
+    EmbeddedChannel serverChannel = attachChannel(connection);
+    connection.become(ConnectionState.CONNECTING);
+    HttpRequest initialRequest = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/");
+    connection.setInitialRequest(initialRequest);
+
+    // A pool that lends connections still connecting hands this one to client B, which then gives
+    // up on its own request.
+    ClientToProxyConnection clientB = mock();
+    clientB.channel = new EmbeddedChannel();
+    when(clientB.getCurrentState()).thenReturn(ConnectionState.AWAITING_INITIAL);
+    connection.setCurrentClientConnectionForRequest(clientB);
+    HttpRequest requestB = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/b");
+    ChannelFuture writeB = connection.write(requestB);
+
+    connection.abandonInitialRequest(clientB, requestB);
+    connection.closeIfStillServing(clientB, requestB);
+    serverChannel.runPendingTasks();
+
+    assertThat(serverChannel.isOpen())
+        .as("the connection is still being set up for the initial request")
+        .isTrue();
+
+    connection.failPendingWrites(null);
+    assertThat(writeB.isDone()).isTrue();
+    serverChannel.finishAndReleaseAll();
+  }
+
+  @Test
+  @DisplayName("the initial request is forwarded for its flow owner, not a client that borrowed it")
+  void initialRequestIsForwardedForFlowOwnerAfterBorrow() throws Exception {
+    ProxyToServerConnection connection = createPooledConnection();
+    EmbeddedChannel serverChannel = attachChannel(connection);
+    connection.become(ConnectionState.CONNECTING);
+    HttpRequest initialRequest = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/");
+    connection.setInitialRequest(initialRequest);
+    clientConnection.channel = new EmbeddedChannel();
+    when(clientConnection.getCurrentState()).thenReturn(ConnectionState.AWAITING_INITIAL);
+
+    // A pool that lends connections still connecting hands this one to client B, which gives up on
+    // its own request; the connection stays set up for the initial request.
+    ClientToProxyConnection clientB = mock();
+    clientB.channel = new EmbeddedChannel();
+    when(clientB.getCurrentState()).thenReturn(ConnectionState.AWAITING_INITIAL);
+    connection.setCurrentClientConnectionForRequest(clientB);
+
+    connection.connectionSucceeded(clientConnection, true);
+    serverChannel.runPendingTasks();
+
+    assertThat((Object) serverChannel.readOutbound()).isSameAs(initialRequest);
+    verify(pool)
+        .registerPendingRequest(serverChannel, clientConnection, initialRequest, filters, null);
+    assertThat(connection.getClientConnection()).isSameAs(clientConnection);
+    serverChannel.finishAndReleaseAll();
+  }
+
+  private static EmbeddedChannel attachChannel(ProxyToServerConnection connection)
+      throws Exception {
+    EmbeddedChannel serverChannel = new EmbeddedChannel();
+    ChannelHandlerContext ctx = mock();
+    when(ctx.channel()).thenReturn(serverChannel);
+    connection.handlerAdded(ctx);
+    return serverChannel;
   }
 
   @Test
