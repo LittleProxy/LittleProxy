@@ -215,6 +215,16 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    */
   private final AtomicInteger unansweredRequests = new AtomicInteger();
 
+  /**
+   * How many {@link #respond} calls have not finished writing to the client channel yet. {@code
+   * respond()} runs on the server's event loop: it clears {@link #currentRequest}, runs the
+   * response filters and only then hands the write to the client's event loop. While this is above
+   * zero the client is not idle, even though it has no current request and nothing was written to
+   * its channel yet (#875). Decremented on the client's event loop when the write finishes, in the
+   * same step in which the channel's idle timer sees the write.
+   */
+  private final AtomicInteger responsesInFlight = new AtomicInteger();
+
   /** Set when request buffering is enabled, to tell when a buffered request started arriving. */
   @Nullable private volatile SelectiveRequestBuffering requestBuffering;
 
@@ -629,6 +639,37 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       HttpResponse currentHttpResponse,
       HttpObject httpObject,
       @Nullable String requestId) {
+    // raised before currentRequest is cleared, so that the client's idle timeout never sees a
+    // cleared request without its response in flight
+    responsesInFlight.incrementAndGet();
+    boolean writing = false;
+    try {
+      writing =
+          writeResponse(
+              serverConnection,
+              filters,
+              currentHttpRequest,
+              currentHttpResponse,
+              httpObject,
+              requestId);
+    } finally {
+      if (!writing) {
+        responsesInFlight.decrementAndGet();
+      }
+    }
+  }
+
+  /**
+   * @return whether the response was handed to the client channel. If so, the write's listener
+   *     decrements {@link #responsesInFlight}.
+   */
+  private boolean writeResponse(
+      ProxyToServerConnection serverConnection,
+      HttpFilters filters,
+      HttpRequest currentHttpRequest,
+      HttpResponse currentHttpResponse,
+      HttpObject httpObject,
+      @Nullable String requestId) {
     // we are sending the response to the client, so we are done handling this request. An interim
     // response (e.g. 100 Continue) is not the response: the request still waits for its final one,
     // and must still get a 502 or 504 if the server never sends it.
@@ -642,7 +683,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     httpObject = filters.serverToProxyResponse(httpObject);
     if (httpObject == null) {
       forceDisconnect(serverConnection);
-      return;
+      return false;
     }
 
     final boolean isSwitchingToWebSocketProtocol;
@@ -710,7 +751,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     final HttpObject filteredhttpObject = filters.proxyToClientResponse(httpObject);
     if (filteredhttpObject == null) {
       forceDisconnect(serverConnection);
-      return;
+      return false;
     }
 
     // the request is done once the whole response has reached the client
@@ -730,6 +771,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     write(filteredhttpObject)
         .addListener(
             l -> {
+              responsesInFlight.decrementAndGet();
               if (completesRequest) {
                 requestAnswered();
               }
@@ -745,6 +787,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
               closeConnectionsAfterWriteIfNecessary(
                   serverConnection, currentHttpRequest, currentHttpResponse, filteredhttpObject);
             });
+    return true;
   }
 
   private void resetCurrentRequest() {
@@ -1084,13 +1127,18 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     // idle timeout fired on the client channel. if we aren't waiting on a response from a server,
     // hang up
     ProxyToServerConnection serverConnection = currentServerConnection;
-    if (serverConnection == null
-        || isIdleBetweenRequests(serverConnection)
-        // the server has read data as recently as the client: both sides are idle. Not while a
-        // request awaits its response: an interim response (e.g. 100 Continue) makes the server
-        // read recently, or in the same millisecond, without answering it. The server
-        // connection's idle timeout answers 504 instead.
-        || (currentRequest.get() == null && lastReadTime <= serverConnection.lastReadTime)) {
+    boolean idle =
+        serverConnection == null
+            || isIdleBetweenRequests(serverConnection)
+            // the server has read data as recently as the client: both sides are idle. Not while a
+            // request awaits its response: an interim response (e.g. 100 Continue) makes the server
+            // read recently, or in the same millisecond, without answering it. The server
+            // connection's idle timeout answers 504 instead.
+            || (currentRequest.get() == null && lastReadTime <= serverConnection.lastReadTime);
+    // Checked after currentRequest, never before: respond() raises responsesInFlight and then
+    // clears currentRequest, so in this order a cleared request is never seen without its response
+    // in flight. A response on its way to the client channel is not idleness (#875).
+    if (idle && responsesInFlight.get() == 0) {
       super.timedOut();
       recordConnectionTimedOut();
     }
