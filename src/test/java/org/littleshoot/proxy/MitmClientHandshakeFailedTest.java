@@ -122,6 +122,14 @@ final class MitmClientHandshakeFailedTest {
                   @Override
                   public void clientMitmHandshakeFailed(
                       FullFlowContext flowContext, HttpRequest connectRequest, Throwable cause) {
+                    throw new IllegalStateException("must not keep later trackers from running");
+                  }
+                })
+            .plusActivityTracker(
+                new ActivityTrackerAdapter() {
+                  @Override
+                  public void clientMitmHandshakeFailed(
+                      FullFlowContext flowContext, HttpRequest connectRequest, Throwable cause) {
                     noMitm.add(flowContext.getServerHostAndPort());
                     failures.add(
                         connectRequest.method()

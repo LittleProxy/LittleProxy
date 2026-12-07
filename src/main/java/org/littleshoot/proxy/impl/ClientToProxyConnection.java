@@ -2330,13 +2330,15 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
   void recordClientMitmHandshakeFailed(
       ProxyToServerConnection serverConnection, HttpRequest connectRequest, Throwable cause) {
     LOG.debug("Client failed the MITM TLS handshake for {}", connectRequest.uri(), cause);
-    try {
-      FullFlowContext flowContext = flowContextForServerConnection(serverConnection);
-      for (ActivityTracker tracker : proxyServer.getActivityTrackers()) {
+    FullFlowContext flowContext = flowContextForServerConnection(serverConnection);
+    for (ActivityTracker tracker : proxyServer.getActivityTrackers()) {
+      // Isolate trackers: one that throws must not keep the others (which may decide whether to
+      // MITM this server next time) from learning about the failure.
+      try {
         tracker.clientMitmHandshakeFailed(flowContext, connectRequest, cause);
+      } catch (Exception e) {
+        LOG.error("Unable to recordClientMitmHandshakeFailed", e);
       }
-    } catch (Exception e) {
-      LOG.error("Unable to recordClientMitmHandshakeFailed", e);
     }
   }
 
