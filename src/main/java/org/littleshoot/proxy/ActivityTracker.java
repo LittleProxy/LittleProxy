@@ -21,6 +21,26 @@ public interface ActivityTracker {
   /** Record that a client's SSL handshake completed. */
   void clientSSLHandshakeSucceeded(FlowContext flowContext, SSLSession sslSession);
 
+  /**
+   * Record that the client failed the TLS handshake of a man-in-the-middled {@code CONNECT}: the
+   * client rejected the certificate that the {@link MitmManager} issued (for example, because it
+   * doesn't trust the proxy's CA or pins the server's certificate), closed the connection during
+   * the handshake, or the handshake timed out.
+   *
+   * <p>The proxy cannot fall back to tunneling on this connection: the client has already given up
+   * on it. To tunnel the client's next connections to the same server instead, remember the failure
+   * and return {@code false} from {@link HttpFilters#proxyToServerAllowMitm()} for later {@code
+   * CONNECT} requests to {@link FullFlowContext#getServerHostAndPort()}.
+   *
+   * <p>This default implementation does nothing.
+   *
+   * @param flowContext the flow of the {@code CONNECT}
+   * @param connectRequest the {@code CONNECT} request being man-in-the-middled
+   * @param cause why the handshake failed
+   */
+  default void clientMitmHandshakeFailed(
+      FullFlowContext flowContext, HttpRequest connectRequest, Throwable cause) {}
+
   /** Record that a client disconnected. */
   void clientDisconnected(FlowContext flowContext, SSLSession sslSession);
 
