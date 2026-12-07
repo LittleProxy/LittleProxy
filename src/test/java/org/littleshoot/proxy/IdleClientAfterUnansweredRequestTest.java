@@ -42,14 +42,17 @@ final class IdleClientAfterUnansweredRequestTest {
   private final ServerSocket upstream =
       new ServerSocket(0, 50, InetAddress.getByName(UPSTREAM_HOST));
 
-  /** How long the proxy takes to hand a 504 to the client, see {@link SlowGatewayTimeout}. */
+  /** How long the proxy takes to hand a 504 to the client, see {@link SlowResponses}. */
   private volatile long gatewayTimeoutDelayMillis;
+
+  /** How long the proxy takes to hand a server's 200 to the client, see {@link SlowResponses}. */
+  private volatile long okDelayMillis;
 
   private final HttpProxyServer proxyServer =
       DefaultHttpProxyServer.bootstrap()
           .withPort(0)
           .withIdleConnectionTimeout(IDLE_TIMEOUT_SECONDS)
-          .withFiltersSource(new SlowGatewayTimeout())
+          .withFiltersSource(new SlowResponses())
           .start();
 
   /** Keeps the upstream socket open until the test ends, for the cases where it must not close. */
@@ -101,6 +104,29 @@ final class IdleClientAfterUnansweredRequestTest {
 
     try (Socket client = connectToProxy()) {
       assertThat(sendAndReadStatusLine(client, get())).isEqualTo("HTTP/1.1 504 Gateway Timeout");
+    }
+  }
+
+  /**
+   * #875: a server's response is handled on the server's event loop, which marks the request as
+   * answered, runs the response filters and only then writes to the client channel. The client must
+   * not be closed by its idle timeout in between. Here the response arrives halfway through the
+   * idle timeout and then spends a whole idle timeout in a filter, so the client's idle timeout
+   * always fires while the response is on its way.
+   */
+  @Test
+  void keepsClientWhileServerResponseIsOnItsWay() throws IOException {
+    okDelayMillis = IDLE_TIMEOUT_SECONDS * 1000L;
+    serveOneRequest(
+        (in, out) -> {
+          Thread.sleep(IDLE_TIMEOUT_SECONDS * 500L);
+          write(out, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+          awaitTestEnd();
+        });
+
+    try (Socket client = connectToProxy()) {
+      assertThat(sendAndReadStatusLine(client, get())).isEqualTo("HTTP/1.1 200 OK");
+      assertClosedByProxy(client);
     }
   }
 
@@ -170,10 +196,11 @@ final class IdleClientAfterUnansweredRequestTest {
   }
 
   /**
-   * Delays handing a 504 to the client by {@link #gatewayTimeoutDelayMillis}. The delay runs after
-   * the proxy marked the request as answered, and before the response is written.
+   * Delays handing a 504 to the client by {@link #gatewayTimeoutDelayMillis}, and a 200 by {@link
+   * #okDelayMillis}. The delay runs after the proxy marked the request as answered, and before the
+   * response is written.
    */
-  private final class SlowGatewayTimeout extends HttpFiltersSourceAdapter {
+  private final class SlowResponses extends HttpFiltersSourceAdapter {
     @Override
     public HttpFilters filterRequest(HttpRequest originalRequest, ChannelHandlerContext ctx) {
       return new HttpFiltersAdapter(originalRequest, ctx) {
@@ -182,6 +209,9 @@ final class IdleClientAfterUnansweredRequestTest {
           if (httpObject instanceof HttpResponse
               && ((HttpResponse) httpObject).status().equals(HttpResponseStatus.GATEWAY_TIMEOUT)) {
             sleep(gatewayTimeoutDelayMillis);
+          } else if (httpObject instanceof HttpResponse
+              && ((HttpResponse) httpObject).status().equals(HttpResponseStatus.OK)) {
+            sleep(okDelayMillis);
           }
           return httpObject;
         }
