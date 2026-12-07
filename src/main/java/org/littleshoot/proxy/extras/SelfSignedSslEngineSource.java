@@ -35,6 +35,12 @@ public class SelfSignedSslEngineSource implements SslEngineSource {
 
   private static final String PROTOCOL = "TLS";
 
+  /**
+   * Guards generating a missing key store, so that a concurrent caller never loads a key store that
+   * {@code keytool} is still writing.
+   */
+  private static final Object KEY_STORE_GENERATION_LOCK = new Object();
+
   private final String alias;
   private final String password;
   private final String keyStoreFile;
@@ -174,8 +180,10 @@ public class SelfSignedSslEngineSource implements SslEngineSource {
       return loadKeyStore(resourceUrl);
     } else {
       File keyStoreLocalFile = new File(keyStoreFile);
-      if (!keyStoreLocalFile.isFile()) {
-        initializeKeyStore(keyStoreLocalFile);
+      synchronized (KEY_STORE_GENERATION_LOCK) {
+        if (!keyStoreLocalFile.isFile()) {
+          initializeKeyStore(keyStoreLocalFile);
+        }
       }
       return loadKeyStore(keyStoreLocalFile.toURI().toURL());
     }
