@@ -478,6 +478,7 @@ final class ProxyToServerConnectionWriteBlockingTest {
     DefaultHttpContent contentB = new DefaultHttpContent(Unpooled.buffer(1).writeByte(2));
     ChannelFuture writeB = connection.write(contentB);
 
+    connection.abandonInitialRequest(clientConnection, initialRequest);
     connection.closeIfStillServing(clientConnection, initialRequest);
     serverChannel.runPendingTasks();
     assertThat(serverChannel.isOpen()).as("the connection now serves client B").isTrue();
@@ -500,6 +501,24 @@ final class ProxyToServerConnectionWriteBlockingTest {
   }
 
   @Test
+  @DisplayName("only the client that gave up on the initial request counts as having abandoned it")
+  void initialRequestIsAbandonedOnlyByItsClient() throws Exception {
+    ProxyToServerConnection connection = createPooledConnection();
+    connection.become(ConnectionState.CONNECTING);
+    HttpRequest initialRequest =
+        new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/slow");
+    connection.setInitialRequest(initialRequest);
+    ClientToProxyConnection clientB = mock();
+
+    connection.abandonInitialRequest(clientConnection, initialRequest);
+
+    assertThat(connection.initialRequestAbandonedBy(clientConnection)).isTrue();
+    assertThat(connection.initialRequestAbandonedBy(clientB))
+        .as("a client that borrowed the connection still gets its own 502")
+        .isFalse();
+  }
+
+  @Test
   @DisplayName(
       "a connection abandoned before its channel existed closes instead of forwarding the request")
   void connectionAbandonedBeforeItsChannelExistedClosesOnSuccess() throws Exception {
@@ -510,6 +529,7 @@ final class ProxyToServerConnectionWriteBlockingTest {
     connection.setInitialRequest(initialRequest);
     connection.setCurrentClientConnectionForRequest(clientConnection);
 
+    connection.abandonInitialRequest(clientConnection, initialRequest);
     connection.closeIfStillServing(clientConnection, initialRequest);
     EmbeddedChannel serverChannel = attachChannel(connection);
     connection.connectionSucceeded(clientConnection, true);
@@ -539,6 +559,7 @@ final class ProxyToServerConnectionWriteBlockingTest {
     HttpRequest requestB = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/b");
     ChannelFuture writeB = connection.write(requestB);
 
+    connection.abandonInitialRequest(clientB, requestB);
     connection.closeIfStillServing(clientB, requestB);
     serverChannel.runPendingTasks();
 

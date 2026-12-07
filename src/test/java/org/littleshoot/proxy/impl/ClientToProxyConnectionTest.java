@@ -162,7 +162,7 @@ class ClientToProxyConnectionTest {
     when(serverConnection.getInitialRequest()).thenReturn(get("/"));
     when(serverConnection.getServerHostAndPort()).thenReturn("localhost:8080");
     when(serverConnection.connectionFailed(cause)).thenReturn(false);
-    when(serverConnection.initialRequestAbandoned()).thenReturn(true);
+    when(serverConnection.initialRequestAbandonedBy(client)).thenReturn(true);
 
     client.serverConnectionFailed(serverConnection, ConnectionState.CONNECTING, cause);
     clientChannel.runPendingTasks();

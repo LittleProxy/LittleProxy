@@ -224,7 +224,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
   /**
    * The {@link #initialRequest} whose client gave up on it while this connection was still
-   * connecting for it (see {@link #closeIfStillServing}). A connection flow that ends after that
+   * connecting for it (see {@link #abandonInitialRequest}). A connection flow that ends after that
    * doesn't forward the request, and closes the connection without retrying unless another client
    * queued messages on it in the meantime.
    */
@@ -537,10 +537,9 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    * where {@link #markResponseComplete()} hands the connection back to the pool: if it still serves
    * the client there, no other client can have borrowed it.
    *
-   * <p>A connection still connecting for {@code request} may not even have a channel yet. It is
-   * marked, so that a connection flow ending after this doesn't forward the request, and closes the
-   * connection without retrying, unless another client borrowed it in the meantime and queued
-   * messages on it: see {@link #clientGaveUpOnInitialRequest()}.
+   * <p>A connection still connecting for {@code request} may not even have a channel yet: {@link
+   * #abandonInitialRequest} marks it first, so that its connection flow doesn't forward the request
+   * when it ends.
    *
    * <p>Closes at once rather than with {@link #disconnect()}: a server that stalled may not be
    * reading the request either, and the pending output would never drain.
@@ -548,14 +547,6 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   void closeIfStillServing(ClientToProxyConnection client, HttpRequest request) {
     if (connectionPool == null) {
       return;
-    }
-    // Under connectLock, like the forwarding decision in connectionSucceeded(): marked before that
-    // decision, the request is not forwarded. write() takes the lock on the client's event loop
-    // too.
-    synchronized (connectLock) {
-      if (initialRequest == request) {
-        abandonedInitialRequest = new AbandonedRequest(request, client);
-      }
     }
     Channel ch = channel;
     if (ch == null) {
@@ -579,6 +570,28 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   }
 
   /**
+   * Marks {@code request}, if this pooled connection is still connecting for it, as given up by
+   * {@code client}: a connection flow ending after this doesn't forward the request, and closes the
+   * connection without retrying, unless another client borrowed it in the meantime and queued
+   * messages on it (see {@link #clientGaveUpOnInitialRequest()}). Call it before anything else that
+   * handles the timed-out request, such as its filters' timeout callback, which may take a while:
+   * the request must not be forwarded after the client was told it timed out.
+   */
+  void abandonInitialRequest(ClientToProxyConnection client, HttpRequest request) {
+    if (connectionPool == null) {
+      return;
+    }
+    // Under connectLock, like the forwarding decision in connectionSucceeded(): marked before that
+    // decision, the request is not forwarded. write() takes the lock on the client's event loop
+    // too.
+    synchronized (connectLock) {
+      if (initialRequest == request) {
+        abandonedInitialRequest = new AbandonedRequest(request, client);
+      }
+    }
+  }
+
+  /**
    * Whether a request of {@code client} was written on this established connection and its response
    * isn't complete yet.
    */
@@ -589,10 +602,10 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   }
 
   /**
-   * Whether the client of {@link #initialRequest} gave up on it (see {@link #closeIfStillServing})
-   * and the connection flow, now ending, has nobody else to serve. Drops the messages that client
-   * queued, in case its disconnect hasn't done so yet. Other clients' queued messages are kept: a
-   * pool may lend a connection that is still connecting.
+   * Whether the client of {@link #initialRequest} gave up on it (see {@link
+   * #abandonInitialRequest}) and the connection flow, now ending, has nobody else to serve. Drops
+   * the messages that client queued, in case its disconnect hasn't done so yet. Other clients'
+   * queued messages are kept: a pool may lend a connection that is still connecting.
    *
    * @return true if no other client queued messages either: the connection is of no use
    */
@@ -608,11 +621,21 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   }
 
   /**
-   * Whether the client of {@link #initialRequest} gave up on it: see {@link #closeIfStillServing}.
+   * Whether the client of {@link #initialRequest} gave up on it: see {@link
+   * #abandonInitialRequest}.
    */
-  boolean initialRequestAbandoned() {
+  private boolean initialRequestAbandoned() {
     AbandonedRequest abandoned = abandonedInitialRequest;
     return abandoned != null && abandoned.request == initialRequest;
+  }
+
+  /**
+   * Whether {@code client} gave up on {@link #initialRequest}: see {@link #abandonInitialRequest}.
+   * Another client that borrowed this connection still gets its own answer.
+   */
+  boolean initialRequestAbandonedBy(ClientToProxyConnection client) {
+    AbandonedRequest abandoned = abandonedInitialRequest;
+    return abandoned != null && abandoned.request == initialRequest && abandoned.client == client;
   }
 
   /* *************************************************************************

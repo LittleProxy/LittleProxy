@@ -974,13 +974,18 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       // the request completed while the timer was firing
       return;
     }
+    ProxyToServerConnection pooled = timeout.pooledServerConnection;
+    if (pooled != null) {
+      // before the filters' timeout callback: a connection that finishes its setup meanwhile must
+      // not forward the request the client is about to be told timed out
+      pooled.abandonInitialRequest(this, timeout.request);
+    }
     try {
       answerTimedOutRequest(timeout);
     } finally {
       // Closing the client doesn't close a shared pooled server connection: it would stay borrowed
       // by the abandoned request. Close it only now that the 504 is on its way: closing a
       // connection still being set up fails the setup, whose 502 must not overtake the 504.
-      ProxyToServerConnection pooled = timeout.pooledServerConnection;
       if (pooled != null) {
         pooled.closeIfStillServing(this, timeout.request);
       }
@@ -1245,7 +1250,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     // A client that gave up on the request (its timeout is up) got a 504 or was closed instead: a
     // 502 now could overtake that 504, or follow it on a connection about to close
     boolean keepAlive =
-        !serverConnection.initialRequestAbandoned() && writeBadGateway(initialRequest);
+        !serverConnection.initialRequestAbandonedBy(this) && writeBadGateway(initialRequest);
 
     // the failed server connection is dead: forget it, so the client's idle timeout can close the
     // client (it no longer waits for any server) and the dead connection isn't kept reachable
