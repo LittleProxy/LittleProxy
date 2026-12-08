@@ -1,7 +1,15 @@
 # Release Notes
 
-- 2.12.0 (TBD, https://github.com/LittleProxy/LittleProxy/milestone/56?closed=1)
-  - TBD
+- 2.12.0 (08.12.2026, https://github.com/LittleProxy/LittleProxy/milestone/56?closed=1)
+  - #55 add per-request timeout -- see `HttpFilters#requestTimeout()` (#876) (#877)
+  - #51 allow buffering only selected requests -- see `HttpFiltersSource#shouldBufferRequest()` (#873)
+  - #67 report client MITM handshake failures -- see `ActivityTracker#clientMitmHandshakeFailed()` (#879)
+  - correlate proxy activity with ULID request IDs -- see `requestId` parameter in `ActivityTracker` (#824) by Charles Lescot
+  - #35 fix WebSocket upgrade in non-transparent mode (#872)
+  - #25 tell MITM clients when the server closes the connection (#870)
+  - #53 close idle client connection after an unanswered request (#874)
+  - #875 keep the client open while a proxied response is on its way (#880)
+  - fix race when generating the key store in `SelfSignedSslEngineSource` (#877)
 
 - 2.11.0 (28.11.2026, https://github.com/LittleProxy/LittleProxy/milestone/55?closed=1)
   - #827 don't block the Netty event loop while an upstream connection is being established; buffer writes until the connection is ready (#832)
