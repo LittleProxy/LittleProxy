@@ -1815,10 +1815,12 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
             int statusCode = httpResponse.status().code();
             if (httpResponse.decoderResult().isFailure()) {
               // The response could not be parsed properly, even if its status line looks like 2xx
-              flow.fail(
-                  new IOException(
-                      "Chained proxy sent a malformed response to CONNECT",
-                      httpResponse.decoderResult().cause()));
+              // The decoder exception can echo peer-supplied text, so keep it out of the failure
+              // reported to callbacks and the INFO log; it is available at debug level only.
+              LOG.debug(
+                  "Malformed CONNECT response from chained proxy",
+                  httpResponse.decoderResult().cause());
+              flow.fail(new IOException("Chained proxy sent a malformed response to CONNECT"));
             } else if (statusCode >= 200 && statusCode <= 299) {
               flow.advance();
             } else {
