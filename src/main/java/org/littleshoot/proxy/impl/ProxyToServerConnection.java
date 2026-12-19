@@ -1813,11 +1813,18 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
           if (msg instanceof HttpResponse) {
             HttpResponse httpResponse = (HttpResponse) msg;
             int statusCode = httpResponse.status().code();
-            if (statusCode >= 200 && statusCode <= 299) {
+            if (httpResponse.decoderResult().isFailure()) {
+              // The response could not be parsed properly, even if its status line looks like 2xx
+              flow.fail(
+                  new IOException(
+                      "Chained proxy sent a malformed response to CONNECT",
+                      httpResponse.decoderResult().cause()));
+            } else if (statusCode >= 200 && statusCode <= 299) {
               flow.advance();
             } else {
+              // Report only the numeric status: the reason phrase is peer-supplied text
               flow.fail(
-                  new IOException("Chained proxy rejected CONNECT with " + httpResponse.status()));
+                  new IOException("Chained proxy rejected CONNECT with status " + statusCode));
             }
           } else {
             flow.fail(
