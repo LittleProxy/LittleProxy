@@ -1302,9 +1302,16 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
           // Capture the state before disconnecting: serverConnectionFailed reports it as the state
           // before the failure, and disconnecting moves us to DISCONNECTED.
           ConnectionState lastStateBeforeFailure = getCurrentState();
+          // A request awaiting its response is answered once the channel closes, by
+          // ClientToProxyConnection#serverClosedBeforeResponseCompleted (502, or closing the
+          // client if the response was cut off). Reporting it here as a connection failure would
+          // pre-empt that and leave the client waiting.
+          boolean answeredOnClose = !isConnecting() && currentHttpRequest != null;
           LOG.info("Disconnecting open connection to server");
           disconnect();
-          getClientConnection().serverConnectionFailed(this, lastStateBeforeFailure, cause);
+          if (!answeredOnClose) {
+            getClientConnection().serverConnectionFailed(this, lastStateBeforeFailure, cause);
+          }
         }
       }
     }

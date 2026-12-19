@@ -9,6 +9,7 @@ import static org.littleshoot.proxy.HttpFiltersAdapter.NOOP_FILTER;
 import static org.littleshoot.proxy.impl.ConnectionState.AWAITING_CHUNK;
 import static org.littleshoot.proxy.impl.ConnectionState.AWAITING_INITIAL;
 import static org.littleshoot.proxy.impl.ConnectionState.AWAITING_PROXY_AUTHENTICATION;
+import static org.littleshoot.proxy.impl.ConnectionState.DISCONNECTED;
 import static org.littleshoot.proxy.impl.ConnectionState.DISCONNECT_REQUESTED;
 import static org.littleshoot.proxy.impl.ConnectionState.NEGOTIATING_CONNECT;
 
@@ -1356,7 +1357,13 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     // exactly one ClientToProxyConnection per ProxyToServerConnection, and vice versa.
     if (isTunneling() || isMitming()) {
       disconnect();
+      return;
     }
+
+    // A connection that closes while saturated never reports becoming writable again, so reading
+    // from the client must be resumed here or the next request on this keep-alive connection is
+    // never read.
+    resumeReadingIfNoServerSaturated(serverConnection);
   }
 
   /**
@@ -1421,11 +1428,16 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    * When a server becomes writeable, we check to see if all servers are writeable and if they are,
    * we resume reading.
    */
-  protected synchronized void serverBecameWriteable(ProxyToServerConnection serverConnection) {
+  protected void serverBecameWriteable(ProxyToServerConnection serverConnection) {
+    resumeReadingIfNoServerSaturated(serverConnection);
+  }
+
+  private synchronized void resumeReadingIfNoServerSaturated(
+      ProxyToServerConnection serverConnection) {
     boolean anyServersSaturated = false;
     ProxyToServerConnection current = currentServerConnection;
     for (ProxyToServerConnection otherServerConnection : serverConnectionsByHostAndPort.values()) {
-      if (otherServerConnection.isSaturated()) {
+      if (isLiveAndSaturated(otherServerConnection)) {
         anyServersSaturated = true;
         break;
       }
@@ -1433,13 +1445,23 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     if (!anyServersSaturated
         && current != null
         && current != serverConnection
-        && current.isSaturated()) {
+        && isLiveAndSaturated(current)) {
       anyServersSaturated = true;
     }
     if (!anyServersSaturated) {
       LOG.info("All server connections writeable, resuming reading");
       resumeReading();
     }
+  }
+
+  /**
+   * Closed connections stay in {@link #serverConnectionsByHostAndPort} for reuse, but their
+   * channels never become writable again, so they must not keep the client from being read.
+   */
+  private static boolean isLiveAndSaturated(ProxyToServerConnection serverConnection) {
+    return !serverConnection.is(DISCONNECTED)
+        && !serverConnection.isConnecting()
+        && serverConnection.isSaturated();
   }
 
   @Override
