@@ -1,13 +1,20 @@
 package org.littleshoot.proxy.websockets;
 
+import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.littleshoot.proxy.HttpProxyServer;
 import org.littleshoot.proxy.HttpProxyServerBootstrap;
 import org.littleshoot.proxy.extras.TestMitmManager;
@@ -38,9 +45,9 @@ public final class WebSocketClientServerTest {
     }
   }
 
-  private void startProxy(final boolean withSsl) {
+  private void startProxy(final boolean withSsl, final boolean transparent) {
     final HttpProxyServerBootstrap bootstrap =
-        DefaultHttpProxyServer.bootstrap().withTransparent(true).withPort(0);
+        DefaultHttpProxyServer.bootstrap().withTransparent(transparent).withPort(0);
     if (withSsl) {
       bootstrap.withManInTheMiddle(new TestMitmManager());
     }
@@ -61,39 +68,87 @@ public final class WebSocketClientServerTest {
     testIntegration(true);
   }
 
-  @Test
+  @ParameterizedTest(name = "transparent={0}")
+  @ValueSource(booleans = {true, false})
   @Timeout(TEST_TIMEOUT_SECONDS)
-  public void proxiedInsecureConnectionWsScheme() throws Exception {
-    testIntegration(false, true, "ws");
+  public void proxiedInsecureConnectionWsScheme(final boolean transparent) throws Exception {
+    testIntegration(false, true, "ws", transparent);
   }
 
-  @Test
+  @ParameterizedTest(name = "transparent={0}")
+  @ValueSource(booleans = {true, false})
   @Timeout(TEST_TIMEOUT_SECONDS)
-  public void proxiedInsecureConnectionHttpScheme() throws Exception {
-    testIntegration(false, true, "http");
+  public void proxiedInsecureConnectionHttpScheme(final boolean transparent) throws Exception {
+    testIntegration(false, true, "http", transparent);
   }
 
-  @Test
+  @ParameterizedTest(name = "transparent={0}")
+  @ValueSource(booleans = {true, false})
   @Timeout(TEST_TIMEOUT_SECONDS)
-  public void proxiedSecureConnectionWssScheme() throws Exception {
-    testIntegration(true, true, "wss");
+  public void proxiedSecureConnectionWssScheme(final boolean transparent) throws Exception {
+    testIntegration(true, true, "wss", transparent);
   }
 
+  @ParameterizedTest(name = "transparent={0}")
+  @ValueSource(booleans = {true, false})
+  @Timeout(TEST_TIMEOUT_SECONDS)
+  public void proxiedSecureConnectionHttpsScheme(final boolean transparent) throws Exception {
+    testIntegration(true, true, "https", transparent);
+  }
+
+  /**
+   * The shared connection pool decides on the request as the client sent it, where the Upgrade
+   * token is only in Proxy-Connection, so it treats it as plain HTTP. The proxy must then not turn
+   * it into a WebSocket handshake either, or the upgrade would take over a pooled connection.
+   */
   @Test
   @Timeout(TEST_TIMEOUT_SECONDS)
-  public void proxiedSecureConnectionHttpsScheme() throws Exception {
-    testIntegration(true, true, "https");
+  public void upgradeTokenOnlyInProxyConnectionIsNotForwarded() throws Exception {
+    final InetSocketAddress serverAddress = server.start(false, CONNECT_TIMEOUT);
+    proxy =
+        DefaultHttpProxyServer.bootstrap().withPort(0).withSharedServerConnectionPool(true).start();
+    final InetSocketAddress proxyAddress = proxy.getListenAddress();
+    final String target = serverAddress.getHostString() + ":" + serverAddress.getPort();
+
+    try (Socket socket = new Socket(proxyAddress.getHostString(), proxyAddress.getPort())) {
+      socket.setSoTimeout((int) RESPONSE_TIMEOUT.toMillis());
+      final OutputStream out = socket.getOutputStream();
+      out.write(
+          ("GET http://"
+                  + target
+                  + WebSocketServer.WEBSOCKET_PATH
+                  + " HTTP/1.1\r\n"
+                  + "Host: "
+                  + target
+                  + "\r\n"
+                  + "Connection: keep-alive\r\n"
+                  + "Proxy-Connection: Upgrade\r\n"
+                  + "Upgrade: websocket\r\n"
+                  + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                  + "Sec-WebSocket-Version: 13\r\n"
+                  + "\r\n")
+              .getBytes(US_ASCII));
+      out.flush();
+
+      final BufferedReader in =
+          new BufferedReader(new InputStreamReader(socket.getInputStream(), US_ASCII));
+      assertThat(in.readLine()).isEqualTo("HTTP/1.1 400 Bad Request");
+    }
   }
 
   private void testIntegration(final boolean withSsl) throws Exception {
-    testIntegration(withSsl, false, withSsl ? "wss" : "ws");
+    testIntegration(withSsl, false, withSsl ? "wss" : "ws", false);
   }
 
-  private void testIntegration(final boolean withSsl, final boolean withProxy, final String scheme)
+  private void testIntegration(
+      final boolean withSsl,
+      final boolean withProxy,
+      final String scheme,
+      final boolean transparent)
       throws Exception {
     final InetSocketAddress serverAddress = server.start(withSsl, CONNECT_TIMEOUT);
     if (withProxy) {
-      startProxy(withSsl);
+      startProxy(withSsl, transparent);
     }
 
     final URI serverUri =

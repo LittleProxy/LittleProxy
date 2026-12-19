@@ -16,6 +16,8 @@ import java.nio.file.Paths;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.Security;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
@@ -34,6 +36,14 @@ public class SelfSignedSslEngineSource implements SslEngineSource {
   private static final Logger LOG = LoggerFactory.getLogger(SelfSignedSslEngineSource.class);
 
   private static final String PROTOCOL = "TLS";
+
+  /**
+   * One lock per key store file (by canonical path, so that different spellings of one file share
+   * it), guarding its generation, so that a concurrent caller never loads a key store that {@code
+   * keytool} is still writing. Callers for other files don't wait.
+   */
+  private static final ConcurrentMap<File, Object> KEY_STORE_GENERATION_LOCKS =
+      new ConcurrentHashMap<>();
 
   private final String alias;
   private final String password;
@@ -174,8 +184,13 @@ public class SelfSignedSslEngineSource implements SslEngineSource {
       return loadKeyStore(resourceUrl);
     } else {
       File keyStoreLocalFile = new File(keyStoreFile);
-      if (!keyStoreLocalFile.isFile()) {
-        initializeKeyStore(keyStoreLocalFile);
+      Object generationLock =
+          KEY_STORE_GENERATION_LOCKS.computeIfAbsent(
+              keyStoreLocalFile.getCanonicalFile(), file -> new Object());
+      synchronized (generationLock) {
+        if (!keyStoreLocalFile.isFile()) {
+          initializeKeyStore(keyStoreLocalFile);
+        }
       }
       return loadKeyStore(keyStoreLocalFile.toURI().toURL());
     }

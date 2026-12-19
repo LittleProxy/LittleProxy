@@ -280,12 +280,40 @@ public final class ProxyUtilsTest {
     assertThat(ProxyUtils.isSwitchingToWebSocketProtocol(request)).isTrue();
   }
 
+  /** Firefox sends "Connection: keep-alive, Upgrade" in its WebSocket handshake. */
+  @Test
+  void request_isSwitchingToWebSocketProtocol_withMultipleConnectionTokens() {
+    HttpRequest request = new DefaultFullHttpRequest(HTTP_1_1, HttpMethod.GET, "/endpoint");
+    request.headers().add(HttpHeaderNames.CONNECTION, "keep-alive, Upgrade");
+    request.headers().add(HttpHeaderNames.UPGRADE, "websocket");
+
+    assertThat(ProxyUtils.isSwitchingToWebSocketProtocol(request)).isTrue();
+  }
+
+  @Test
+  void request_isNotSwitchingToWebSocketProtocol_withoutUpgradeToken() {
+    HttpRequest request = new DefaultFullHttpRequest(HTTP_1_1, HttpMethod.GET, "/endpoint");
+    request.headers().add(HttpHeaderNames.CONNECTION, "keep-alive");
+    request.headers().add(HttpHeaderNames.UPGRADE, "websocket");
+
+    assertThat(ProxyUtils.isSwitchingToWebSocketProtocol(request)).isFalse();
+  }
+
   @Test
   void response_isSwitchingToWebSocketProtocol() {
     HttpResponse response = new DefaultFullHttpResponse(HTTP_1_1, SWITCHING_PROTOCOLS);
     response.headers().add(HttpHeaderNames.UPGRADE, "websocket");
     response.headers().add(HttpHeaderNames.CONNECTION, HttpHeaderNames.UPGRADE);
     response.headers().add(HttpHeaderNames.SEC_WEBSOCKET_ACCEPT, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    assertThat(ProxyUtils.isSwitchingToWebSocketProtocol(response)).isTrue();
+  }
+
+  @Test
+  void response_isSwitchingToWebSocketProtocol_withMultipleConnectionTokens() {
+    HttpResponse response = new DefaultFullHttpResponse(HTTP_1_1, SWITCHING_PROTOCOLS);
+    response.headers().add(HttpHeaderNames.UPGRADE, "websocket");
+    response.headers().add(HttpHeaderNames.CONNECTION, "keep-alive, Upgrade");
 
     assertThat(ProxyUtils.isSwitchingToWebSocketProtocol(response)).isTrue();
   }

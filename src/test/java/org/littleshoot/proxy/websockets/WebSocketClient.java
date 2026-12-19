@@ -110,6 +110,10 @@ public class WebSocketClient {
       if (!handler.handshakeFuture().awaitUninterruptibly(connectTimeout.toMillis())) {
         throw new TimeoutException("Handshake timed out after " + connectTimeout);
       }
+      if (!handler.handshakeFuture().isSuccess()) {
+        throw new IllegalStateException(
+            "WebSocket handshake failed", handler.handshakeFuture().cause());
+      }
       connectionComplete = true;
     } finally {
       if (!connectionComplete) {

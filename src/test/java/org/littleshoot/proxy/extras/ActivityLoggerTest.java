@@ -1,5 +1,6 @@
 package org.littleshoot.proxy.extras;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -35,8 +36,8 @@ class ActivityLoggerTest {
     TestableActivityLogger tracker = new TestableActivityLogger(LogFormat.CLF);
     setupMocks();
 
-    tracker.requestReceivedFromClient(flowContext, request);
-    tracker.responseSentToClient(flowContext, response);
+    tracker.requestReceivedFromClient(flowContext, request, "test-request-id");
+    tracker.responseSentToClient(flowContext, response, "test-request-id");
 
     System.out.println("CLF Log: " + tracker.lastLogMessage);
     // Expecting: 127.0.0.1 - - [Date] "GET /test HTTP/1.1" 200 100
@@ -49,8 +50,8 @@ class ActivityLoggerTest {
     TestableActivityLogger tracker = new TestableActivityLogger(LogFormat.JSON);
     setupMocks();
 
-    tracker.requestReceivedFromClient(flowContext, request);
-    tracker.responseSentToClient(flowContext, response);
+    tracker.requestReceivedFromClient(flowContext, request, "test-request-id");
+    tracker.responseSentToClient(flowContext, response, "test-request-id");
 
     System.out.println("JSON Log: " + tracker.lastLogMessage);
     assertTrue(tracker.lastLogMessage.startsWith("{"));
@@ -68,8 +69,8 @@ class ActivityLoggerTest {
     when(requestHeaders.get("Referer")).thenReturn("http://referrer.com");
     when(requestHeaders.get("User-Agent")).thenReturn("Mozilla/5.0");
 
-    tracker.requestReceivedFromClient(flowContext, request);
-    tracker.responseSentToClient(flowContext, response);
+    tracker.requestReceivedFromClient(flowContext, request, "test-request-id");
+    tracker.responseSentToClient(flowContext, response, "test-request-id");
 
     System.out.println("ELF Log: " + tracker.lastLogMessage);
     // host ident authuser [date] "request" status bytes "referer" "user-agent"
@@ -87,8 +88,8 @@ class ActivityLoggerTest {
     setupMocks();
     when(requestHeaders.get("User-Agent")).thenReturn("Mozilla/5.0");
 
-    tracker.requestReceivedFromClient(flowContext, request);
-    tracker.responseSentToClient(flowContext, response);
+    tracker.requestReceivedFromClient(flowContext, request, "test-request-id");
+    tracker.responseSentToClient(flowContext, response, "test-request-id");
 
     System.out.println("W3C Log: " + tracker.lastLogMessage);
     // date time c-ip cs-method cs-uri-stem sc-status sc-bytes cs(User-Agent)
@@ -101,13 +102,13 @@ class ActivityLoggerTest {
     TestableActivityLogger tracker = new TestableActivityLogger(LogFormat.LTSV);
     setupMocksWithDelay();
 
-    tracker.requestReceivedFromClient(flowContext, request);
+    tracker.requestReceivedFromClient(flowContext, request, "test-request-id");
     // Simulate delay
     try {
       Thread.sleep(10);
     } catch (InterruptedException ignored) {
     }
-    tracker.responseSentToClient(flowContext, response);
+    tracker.responseSentToClient(flowContext, response, "test-request-id");
 
     System.out.println("LTSV Log: " + tracker.lastLogMessage);
     // time:... host:127.0.0.1 method:GET uri:/test status:200 size:100 duration:>=0
@@ -122,8 +123,8 @@ class ActivityLoggerTest {
     TestableActivityLogger tracker = new TestableActivityLogger(LogFormat.CSV);
     setupMocksWithDelay();
 
-    tracker.requestReceivedFromClient(flowContext, request);
-    tracker.responseSentToClient(flowContext, response);
+    tracker.requestReceivedFromClient(flowContext, request, "test-request-id");
+    tracker.responseSentToClient(flowContext, response, "test-request-id");
 
     System.out.println("CSV Log: " + tracker.lastLogMessage);
     // "timestamp","127.0.0.1","GET","/test",200,100,duration,"Mozilla/5.0"
@@ -136,8 +137,8 @@ class ActivityLoggerTest {
     TestableActivityLogger tracker = new TestableActivityLogger(LogFormat.HAPROXY);
     setupMocksWithDelay();
 
-    tracker.requestReceivedFromClient(flowContext, request);
-    tracker.responseSentToClient(flowContext, response);
+    tracker.requestReceivedFromClient(flowContext, request, "test-request-id");
+    tracker.responseSentToClient(flowContext, response, "test-request-id");
 
     System.out.println("HAProxy Log: " + tracker.lastLogMessage);
     // 127.0.0.1 [date] "GET /test HTTP/1.1" 200 100 duration
@@ -150,8 +151,8 @@ class ActivityLoggerTest {
     TestableActivityLogger tracker = new TestableActivityLogger(LogFormat.SQUID);
     setupMocks();
 
-    tracker.requestReceivedFromClient(flowContext, request);
-    tracker.responseSentToClient(flowContext, response);
+    tracker.requestReceivedFromClient(flowContext, request, "test-request-id");
+    tracker.responseSentToClient(flowContext, response, "test-request-id");
 
     System.out.println("Squid Log: " + tracker.lastLogMessage);
     // time elapsed remotehost code/status bytes method URL rfc931
@@ -164,6 +165,38 @@ class ActivityLoggerTest {
     assertTrue(
         tracker.lastLogMessage.matches(
             ".*\\d+ \\d+ 127\\.0\\.0\\.1 TCP_MISS/200 100 GET /test - DIRECT/- -.*"));
+  }
+
+  @Test
+  void interimResponseDoesNotCompleteRequest() {
+    TestableActivityLogger tracker = new TestableActivityLogger(LogFormat.CLF);
+    setupMocks();
+    HttpResponse continueResponse =
+        new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.CONTINUE);
+
+    tracker.requestReceivedFromClient(flowContext, request, "request-1");
+    tracker.responseSentToClient(flowContext, continueResponse, "request-1");
+    assertThat(tracker.lastLogMessage).isNull();
+
+    tracker.responseSentToClient(flowContext, response, "request-1");
+    assertThat(tracker.lastLogMessage).contains("\"GET /test HTTP/1.1\" 200 100");
+  }
+
+  @Test
+  void disconnectDropsOnlyPendingRequestsOfThatFlow() {
+    TestableActivityLogger tracker = new TestableActivityLogger(LogFormat.CLF);
+    setupMocks();
+    FlowContext otherFlowContext = mock();
+
+    tracker.requestReceivedFromClient(flowContext, request, "request-1");
+    tracker.requestReceivedFromClient(otherFlowContext, request, "request-2");
+    tracker.clientDisconnected(otherFlowContext, null);
+
+    tracker.responseSentToClient(otherFlowContext, response, "request-2");
+    assertThat(tracker.lastLogMessage).isNull();
+
+    tracker.responseSentToClient(flowContext, response, "request-1");
+    assertThat(tracker.lastLogMessage).contains("\"GET /test HTTP/1.1\" 200 100");
   }
 
   private static class TestableActivityLogger extends ActivityLogger {
