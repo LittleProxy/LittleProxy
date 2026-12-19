@@ -2083,8 +2083,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
         // disable SNI, re-setup the connection, and restart the connection flow
         disableSni = true;
-        resetConnectionForRetry();
-        connectAndWrite(initialRequest);
+        retryConnection();
 
         return true;
       }
@@ -2102,8 +2101,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
       // Set a flag to skip SSL in the next attempt
       disableSslForNonTls = true;
-      resetConnectionForRetry();
-      connectAndWrite(initialRequest);
+      retryConnection();
 
       return true;
     }
@@ -2126,9 +2124,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     if (chainedProxy != null) {
       LOG.info("Retrying connecting using the next available chained proxy");
 
-      resetConnectionForRetry();
-
-      connectAndWrite(initialRequest);
+      retryConnection();
       return true;
     }
 
@@ -2136,6 +2132,20 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
 
     // no chained proxy fallback or other retry mechanism available
     return false;
+  }
+
+  /**
+   * Restarts the connection flow with the initial request. If the retry cannot even be set up (the
+   * next hop does not resolve), nobody will release the initial request any more, so do it here.
+   */
+  private void retryConnection() throws UnknownHostException {
+    try {
+      resetConnectionForRetry();
+    } catch (UnknownHostException e) {
+      resetInitialRequest();
+      throw e;
+    }
+    connectAndWrite(initialRequest);
   }
 
   /**
