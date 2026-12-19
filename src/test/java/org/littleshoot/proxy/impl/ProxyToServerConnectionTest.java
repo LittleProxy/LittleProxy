@@ -21,6 +21,7 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.DefaultHttpContent;
 import io.netty.handler.codec.http.DefaultHttpRequest;
 import io.netty.handler.codec.http.DefaultHttpResponse;
@@ -564,6 +565,30 @@ final class ProxyToServerConnectionTest {
     assertThat(connection.getCurrentState()).isEqualTo(ConnectionState.DISCONNECT_REQUESTED);
     assertThat(content.refCnt()).as("the retained reference must be released").isEqualTo(1);
     content.release();
+  }
+
+  @Test
+  @DisplayName("a connection failure after success does not release the initial request again")
+  void failureAfterSuccessDoesNotReleaseInitialRequestTwice() throws Exception {
+    ProxyToServerConnection connection = createConnection();
+    clientConnection.channel = new EmbeddedChannel();
+    when(clientConnection.getCurrentState()).thenReturn(ConnectionState.AWAITING_INITIAL);
+    DefaultFullHttpRequest request =
+        new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/");
+    request.retain(); // the test's own reference
+    connection.setInitialRequest(request);
+
+    connection.connectionSucceeded(clientConnection, false);
+    assertThat(request.refCnt()).isEqualTo(1);
+
+    assertThatCode(() -> connection.connectionFailed(new IOException("reset")))
+        .doesNotThrowAnyException();
+
+    assertThat(request.refCnt()).as("released only once").isEqualTo(1);
+    assertThat(connection.getInitialRequest())
+        .as("readers of the initial request must still see it")
+        .isSameAs(request);
+    request.release();
   }
 
   @Test
