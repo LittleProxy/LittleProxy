@@ -1787,6 +1787,10 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
            * when the next request is written. Writing the EmptyLastContent
            * resets its state.
            */
+          // Writing a ref-counted request (a FullHttpRequest, when an HttpObjectAggregator is in
+          // the pipeline) to the channel releases it. The connection still owns the request, e.g.
+          // for MitmEncryptClientChannel and resetInitialRequest(), so write a retained reference.
+          ReferenceCountUtil.retain(initialRequest);
           if (isMitmEnabled) {
             ChannelFuture future = writeToChannel(initialRequest);
             future.addListener(
