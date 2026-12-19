@@ -1810,18 +1810,19 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
         void read(ConnectionFlow flow, Object msg) {
           // Here we're handling the response from a chained proxy to our
           // earlier CONNECT request
-          boolean connectOk = false;
           if (msg instanceof HttpResponse) {
             HttpResponse httpResponse = (HttpResponse) msg;
             int statusCode = httpResponse.status().code();
             if (statusCode >= 200 && statusCode <= 299) {
-              connectOk = true;
+              flow.advance();
+            } else {
+              flow.fail(
+                  new IOException("Chained proxy rejected CONNECT with " + httpResponse.status()));
             }
-          }
-          if (connectOk) {
-            flow.advance();
           } else {
-            flow.fail();
+            flow.fail(
+                new IOException(
+                    "Unexpected response to CONNECT from chained proxy: " + msg.getClass()));
           }
         }
       };

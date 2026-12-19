@@ -1726,7 +1726,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
 
     String userName = StringUtils.substringBefore(decodedValue, ":");
     String password = StringUtils.substringAfter(decodedValue, ":");
-    if (!authenticator.authenticate(userName, password)) {
+    if (!authenticator.authenticate(userName, password, request)) {
       writeAuthenticationRequired(authenticator.getRealm());
       return true;
     }
