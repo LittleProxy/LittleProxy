@@ -82,6 +82,7 @@ import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLHandshakeException;
@@ -213,6 +214,9 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    * process it after connection finishes.
    */
   @Nullable private volatile HttpRequest initialRequest;
+
+  /** The last {@link #initialRequest} that was released, so that it is never released twice. */
+  private final AtomicReference<HttpRequest> releasedInitialRequest = new AtomicReference<>();
 
   /** The filters active when {@link #initialRequest} was received. */
   @Nullable private volatile HttpFilters initialRequestFilters;
@@ -2504,9 +2508,17 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     disconnect();
   }
 
+  /**
+   * Releases the initial request, at most once per request. It is reached from the success path and
+   * from several failure paths, and a failure may arrive after the success path has already run.
+   * {@link #initialRequest} itself stays set: retries, 502 responses and idle-timeout handling read
+   * it.
+   */
   private void resetInitialRequest() {
-    if (initialRequest instanceof ReferenceCounted) {
-      ((ReferenceCounted) initialRequest).release();
+    HttpRequest request = initialRequest;
+    if (request instanceof ReferenceCounted
+        && releasedInitialRequest.getAndSet(request) != request) {
+      ((ReferenceCounted) request).release();
     }
     initialRequestFilters = null;
     initialRequestId = null;
