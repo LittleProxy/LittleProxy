@@ -151,6 +151,19 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
   /** The current HTTP request that this connection is currently servicing. */
   @Nullable private volatile HttpRequest currentRequest;
 
+  /**
+   * True while the client may still be sending the body of {@link #currentRequest}. The request
+   * decoder keeps expecting body bytes in that case, so this connection can't be reused after an
+   * early response.
+   */
+  private volatile boolean requestBodyIncomplete;
+
+  /**
+   * True from the moment a response head is written to the client until its last chunk is written.
+   * If the server dies in between, the client would see the next response as part of this body.
+   */
+  private volatile boolean responseIncomplete;
+
   private final ClientDetails clientDetails = new ClientDetails();
 
   ClientToProxyConnection(
@@ -228,6 +241,9 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     resetCurrentRequest();
     // Make a copy of the original request
     currentRequest = copy(httpRequest);
+    requestBodyIncomplete =
+        !(httpRequest instanceof FullHttpRequest)
+            && (ProxyUtils.isChunked(httpRequest) || HttpUtil.getContentLength(httpRequest, 0) > 0);
 
     // Set up our filters based on the original request. If the HttpFiltersSource returns null
     // (meaning the request/response
@@ -463,6 +479,9 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       LOG.warn("Cannot forward HTTP chunk: no server connection");
       return;
     }
+    if (ProxyUtils.isLastChunk(chunk)) {
+      requestBodyIncomplete = false;
+    }
     currentFilters.clientToProxyRequest(chunk);
     currentFilters.proxyToServerRequest(chunk);
 
@@ -566,6 +585,9 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
 
     if (isSwitchingToWebSocketProtocol) {
       serverConnection.switchToWebSocketProtocol();
+    }
+    if (filteredhttpObject instanceof HttpResponse || ProxyUtils.isLastChunk(filteredhttpObject)) {
+      responseIncomplete = !ProxyUtils.isLastChunk(filteredhttpObject);
     }
     write(filteredhttpObject)
         .addListener(
@@ -832,13 +854,26 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     // The server can drop an established connection before responding, for example by resetting it
     // while a large request body is still being written. Without a response here the client would
     // wait until its own timeout.
-    HttpRequest pendingRequest = currentRequest;
-    if (pendingRequest != null && currentServerConnection == serverConnection) {
-      LOG.info(
-          "Server disconnected before responding to {}; returning 502 Bad Gateway",
-          pendingRequest.uri());
-      boolean keepAlive = writeBadGateway(pendingRequest);
-      become(keepAlive ? AWAITING_INITIAL : DISCONNECT_REQUESTED);
+    if (currentServerConnection == serverConnection) {
+      if (responseIncomplete) {
+        // The client has received part of a response; it can't be completed or followed by another
+        // one on this connection.
+        LOG.info("Server disconnected in the middle of a response; closing client connection");
+        disconnect();
+        return;
+      }
+      HttpRequest pendingRequest = currentRequest;
+      if (pendingRequest != null) {
+        LOG.info("Server disconnected before responding; returning 502 Bad Gateway");
+        boolean keepAlive = writeBadGateway(pendingRequest);
+        if (keepAlive && requestBodyIncomplete) {
+          // The decoder would swallow the client's next request as the rest of this body.
+          LOG.debug("Request body is incomplete; closing client connection after 502");
+          disconnect();
+          return;
+        }
+        become(keepAlive ? AWAITING_INITIAL : DISCONNECT_REQUESTED);
+      }
     }
 
     // A connection that closes while saturated never reports becoming writable again, so reading
