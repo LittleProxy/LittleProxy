@@ -1734,8 +1734,6 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
 
     LOG.debug("Got proxy authorization!");
     // We need to remove the header before sending the request on.
-    String authentication = request.headers().get(HttpHeaderNames.PROXY_AUTHORIZATION);
-    LOG.debug(authentication);
     request.headers().remove(HttpHeaderNames.PROXY_AUTHORIZATION);
     authenticated.set(true);
     return false;

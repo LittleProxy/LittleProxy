@@ -44,7 +44,9 @@ final class RequestAwareProxyAuthenticatorTest {
                   public boolean authenticate(
                       String userName, String password, HttpRequest request) {
                     seenUris.add(request.uri());
-                    return "user".equals(userName) && "pass".equals(password);
+                    return "user".equals(userName)
+                        && "pass".equals(password)
+                        && !request.uri().contains("/forbidden");
                   }
 
                   @Override
@@ -63,21 +65,39 @@ final class RequestAwareProxyAuthenticatorTest {
 
   @Test
   void authenticatorReceivesTheRequest() throws Exception {
-    CredentialsProvider credentials = new BasicCredentialsProvider();
-    credentials.setCredentials(
-        new AuthScope("127.0.0.1", proxyServer.getListenAddress().getPort()),
-        new UsernamePasswordCredentials("user", "pass"));
-    try (CloseableHttpClient client =
-        HttpClients.custom()
-            .setDefaultCredentialsProvider(credentials)
-            .setProxy(new HttpHost("127.0.0.1", proxyServer.getListenAddress().getPort()))
-            .build()) {
+    try (CloseableHttpClient client = clientWithCredentials()) {
       HttpResponse response =
           client.execute(
               new HttpGet("http://127.0.0.1:" + TestUtils.findLocalHttpPort(webServer) + "/"));
       EntityUtils.consume(response.getEntity());
       assertThat(response.getStatusLine().getStatusCode()).isEqualTo(200);
     }
-    assertThat(seenUris).isNotEmpty().allMatch(uri -> uri.contains("127.0.0.1"));
+    assertThat(seenUris)
+        .singleElement()
+        .isEqualTo("http://127.0.0.1:" + TestUtils.findLocalHttpPort(webServer) + "/");
+  }
+
+  @Test
+  void authenticatorCanDenyBasedOnTheRequest() throws Exception {
+    try (CloseableHttpClient client = clientWithCredentials()) {
+      HttpResponse response =
+          client.execute(
+              new HttpGet(
+                  "http://127.0.0.1:" + TestUtils.findLocalHttpPort(webServer) + "/forbidden"));
+      EntityUtils.consume(response.getEntity());
+      assertThat(response.getStatusLine().getStatusCode()).isEqualTo(407);
+    }
+    assertThat(seenUris).isNotEmpty().allMatch(uri -> uri.endsWith("/forbidden"));
+  }
+
+  private CloseableHttpClient clientWithCredentials() {
+    int proxyPort = proxyServer.getListenAddress().getPort();
+    CredentialsProvider credentials = new BasicCredentialsProvider();
+    credentials.setCredentials(
+        new AuthScope("127.0.0.1", proxyPort), new UsernamePasswordCredentials("user", "pass"));
+    return HttpClients.custom()
+        .setDefaultCredentialsProvider(credentials)
+        .setProxy(new HttpHost("127.0.0.1", proxyPort))
+        .build();
   }
 }

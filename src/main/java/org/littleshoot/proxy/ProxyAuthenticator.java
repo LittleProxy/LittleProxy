@@ -22,6 +22,11 @@ public interface ProxyAuthenticator {
    * make request-aware decisions; the default implementation ignores the request and delegates to
    * {@link #authenticate(String, String)}.
    *
+   * <p><b>Note:</b> authentication happens once per client connection: after the first successful
+   * call, later requests on the same (keep-alive or MITM-tunnelled) connection are not
+   * authenticated again, even for a different target host or different headers. Use {@link
+   * HttpFilters} for authorization that must be enforced on every request.
+   *
    * @param userName The username.
    * @param password The password.
    * @param request The request carrying the credentials.
