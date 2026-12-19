@@ -50,6 +50,7 @@ final class ChainedProxyFlowFailureIntegrationTest {
   private ServerSocket fakeChainedProxy;
   private final AtomicInteger attempts = new AtomicInteger();
   private final CopyOnWriteArrayList<String> connectRequests = new CopyOnWriteArrayList<>();
+  private final CopyOnWriteArrayList<Throwable> connectionFailures = new CopyOnWriteArrayList<>();
 
   @BeforeEach
   void setUp() throws Exception {
@@ -107,12 +108,21 @@ final class ChainedProxyFlowFailureIntegrationTest {
           public ChainedProxyType getChainedProxyType() {
             return ChainedProxyType.HTTP;
           }
+
+          @Override
+          public void connectionFailed(Throwable cause) {
+            connectionFailures.add(cause);
+          }
         });
 
     HttpResponse response = httpsGet();
     assertThat(response.getStatusLine().getStatusCode()).isEqualTo(200);
     assertThat(EntityUtils.toString(response.getEntity())).contains("Received");
     assertThat(attempts.get()).as("the chained proxy must have been tried first").isPositive();
+    assertThat(connectionFailures)
+        .as("the failure must report why the chained proxy rejected CONNECT")
+        .singleElement()
+        .satisfies(cause -> assertThat(cause).hasMessageContaining("500"));
     assertThat(connectRequests)
         .as("the chained proxy must have received a CONNECT request")
         .anyMatch(line -> line != null && line.startsWith("CONNECT"));
