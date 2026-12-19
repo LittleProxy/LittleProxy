@@ -1856,12 +1856,15 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
           removeHandlerIfPresent(SOCKS_ENCODER_NAME);
           removeHandlerIfPresent(SOCKS_DECODER_NAME);
           if (msg instanceof Socks4CommandResponse) {
-            if (((Socks4CommandResponse) msg).status() == Socks4CommandStatus.SUCCESS) {
+            Socks4CommandStatus status = ((Socks4CommandResponse) msg).status();
+            if (status == Socks4CommandStatus.SUCCESS) {
               flow.advance();
               return;
             }
+            flow.fail(new IOException("SOCKS4 proxy rejected CONNECT with status " + status));
+            return;
           }
-          flow.fail();
+          flow.fail(unexpectedSocksMessage("SOCKS4", msg));
         }
 
         @Override
@@ -1869,6 +1872,11 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
           // Do not advance the flow until the SOCKS response has been parsed
         }
       };
+
+  private static IOException unexpectedSocksMessage(String protocol, Object msg) {
+    return new IOException(
+        "Unexpected response from " + protocol + " proxy: " + msg.getClass().getSimpleName());
+  }
 
   /** Initiates a SOCKS5 connection. */
   private final ConnectionFlowStep<HttpResponse> SOCKS5InitialRequest =
@@ -1911,8 +1919,12 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
               flow.advance();
               return;
             }
+            flow.fail(
+                new IOException(
+                    "SOCKS5 proxy selected unacceptable auth method " + selectedAuthMethod));
+            return;
           }
-          flow.fail();
+          flow.fail(unexpectedSocksMessage("SOCKS5", msg));
         }
 
         @Override
@@ -1938,13 +1950,16 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
         @Override
         void read(ConnectionFlow flow, Object msg) {
           if (msg instanceof Socks5PasswordAuthResponse) {
-            if (((Socks5PasswordAuthResponse) msg).status() == Socks5PasswordAuthStatus.SUCCESS) {
+            Socks5PasswordAuthStatus status = ((Socks5PasswordAuthResponse) msg).status();
+            if (status == Socks5PasswordAuthStatus.SUCCESS) {
               flow.first(SOCKS5CONNECTRequestWithChainedProxy);
               flow.advance();
               return;
             }
+            flow.fail(new IOException("SOCKS5 proxy rejected password authentication: " + status));
+            return;
           }
-          flow.fail();
+          flow.fail(unexpectedSocksMessage("SOCKS5", msg));
         }
 
         @Override
@@ -1979,12 +1994,15 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
           removeHandlerIfPresent(SOCKS_ENCODER_NAME);
           removeHandlerIfPresent(SOCKS_DECODER_NAME);
           if (msg instanceof Socks5CommandResponse) {
-            if (((Socks5CommandResponse) msg).status() == Socks5CommandStatus.SUCCESS) {
+            Socks5CommandStatus status = ((Socks5CommandResponse) msg).status();
+            if (status == Socks5CommandStatus.SUCCESS) {
               flow.advance();
               return;
             }
+            flow.fail(new IOException("SOCKS5 proxy rejected CONNECT with status " + status));
+            return;
           }
-          flow.fail();
+          flow.fail(unexpectedSocksMessage("SOCKS5", msg));
         }
 
         @Override

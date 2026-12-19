@@ -158,12 +158,20 @@ final class ChainedProxyFlowFailureIntegrationTest {
           public ChainedProxyType getChainedProxyType() {
             return ChainedProxyType.SOCKS5;
           }
+
+          @Override
+          public void connectionFailed(Throwable cause) {
+            connectionFailures.add(cause);
+          }
         });
 
     HttpResponse response = httpsGet();
     assertThat(response.getStatusLine().getStatusCode()).isEqualTo(200);
     assertThat(EntityUtils.toString(response.getEntity())).contains("Received");
     assertThat(attempts.get()).as("the chained proxy must have been tried first").isPositive();
+    assertThat(connectionFailures)
+        .singleElement()
+        .satisfies(cause -> assertThat(cause).hasMessageContaining("unacceptable auth method"));
   }
 
   @Test
@@ -219,12 +227,20 @@ final class ChainedProxyFlowFailureIntegrationTest {
           public String getPassword() {
             return "pass";
           }
+
+          @Override
+          public void connectionFailed(Throwable cause) {
+            connectionFailures.add(cause);
+          }
         });
 
     HttpResponse response = httpsGet();
     assertThat(response.getStatusLine().getStatusCode()).isEqualTo(200);
     assertThat(EntityUtils.toString(response.getEntity())).contains("Received");
     assertThat(attempts.get()).as("the chained proxy must have been tried first").isPositive();
+    assertThat(connectionFailures)
+        .singleElement()
+        .satisfies(cause -> assertThat(cause).hasMessageContaining("password authentication"));
   }
 
   @Test
