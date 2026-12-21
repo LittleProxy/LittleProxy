@@ -2,6 +2,7 @@ package org.littleshoot.proxy.impl;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -9,14 +10,18 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLSession;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.littleshoot.proxy.ActivityTrackerAdapter;
+import org.littleshoot.proxy.FlowContext;
 import org.littleshoot.proxy.HttpProxyServer;
 
 /**
@@ -24,9 +29,9 @@ import org.littleshoot.proxy.HttpProxyServer;
  * <em>before</em> the 101 Switching Protocols response is written, not after.
  *
  * <p>A client may send its first frame as soon as it sees the 101. {@link
- * ClientToProxyConnection#upgradeCleanupDelayMillis} holds the proxy in the state where the 101 is
- * written but its follow-up work has not run, so the frame is guaranteed to arrive in that window.
- * If the HTTP decoder were still installed then, it would answer the frame with 400 Bad Request.
+ * ClientToProxyConnection#upgradeCleanupGate} holds the proxy in the state where the 101 is written
+ * but its follow-up work has not run, so the frame is guaranteed to arrive in that window. If the
+ * HTTP decoder were still installed then, it would answer the frame with 400 Bad Request.
  */
 @Isolated // the hook is static
 final class WebSocketUpgradeOrderingTest {
@@ -37,12 +42,15 @@ final class WebSocketUpgradeOrderingTest {
 
   private final ExecutorService originThreads = Executors.newCachedThreadPool();
   private final CompletableFuture<byte[]> frameReceivedByOrigin = new CompletableFuture<>();
+  private final CompletableFuture<Void> cleanupGate = new CompletableFuture<>();
+  private final CompletableFuture<Void> clientDisconnected = new CompletableFuture<>();
   private HttpProxyServer proxy;
   private ServerSocket origin;
 
   @AfterEach
   void tearDown() throws IOException {
-    ClientToProxyConnection.upgradeCleanupDelayMillis = 0;
+    releaseCleanup();
+    ClientToProxyConnection.upgradeCleanupGate = null;
     if (proxy != null) {
       proxy.abort();
     }
@@ -55,7 +63,7 @@ final class WebSocketUpgradeOrderingTest {
   @Test
   @Timeout(20)
   void firstFrameIsForwardedWhileTheUpgradeFollowUpIsStillPending() throws Exception {
-    ClientToProxyConnection.upgradeCleanupDelayMillis = 1000;
+    ClientToProxyConnection.upgradeCleanupGate = cleanupGate;
     startOriginAndProxy(false);
 
     try (Socket socket = connectToProxy()) {
@@ -66,7 +74,9 @@ final class WebSocketUpgradeOrderingTest {
       out.write(FRAME);
       out.flush();
 
+      // the cleanup is still held, so this is the window the frame had to get through
       assertThat(frameReceivedByOrigin.get(10, TimeUnit.SECONDS)).isEqualTo(FRAME);
+      assertThat(cleanupGate).isNotDone();
     }
   }
 
@@ -76,25 +86,62 @@ final class WebSocketUpgradeOrderingTest {
    */
   @Test
   @Timeout(20)
-  void frameSentByTheOriginRightAfterTheUpgradeIsForwardedOnceTheUpgradeResponseIsWritten()
+  void frameSentByTheOriginRightAfterTheUpgradeWaitsForTheUpgradeResponseToBeWritten()
       throws Exception {
-    ClientToProxyConnection.upgradeCleanupDelayMillis = 500;
+    ClientToProxyConnection.upgradeCleanupGate = cleanupGate;
     startOriginAndProxy(true);
 
     try (Socket socket = connectToProxy()) {
       sendUpgradeRequest(socket.getOutputStream());
       final InputStream in = socket.getInputStream();
-
       assertThat(readUntilEndOfHeaders(in)).startsWith("HTTP/1.1 101");
+
+      // held back while the cleanup is pending
+      socket.setSoTimeout(500);
+      assertThatThrownBy(() -> in.readNBytes(FRAME.length))
+          .isInstanceOf(SocketTimeoutException.class);
+
+      socket.setSoTimeout(10000);
+      releaseCleanup();
       assertThat(in.readNBytes(FRAME.length)).isEqualTo(FRAME);
     }
+  }
+
+  /** The client-side cleanup must still run when the client leaves while the cleanup is pending. */
+  @Test
+  @Timeout(20)
+  void clientDisconnectIsReportedWhenTheClientLeavesBeforeTheUpgradeCleanupRuns() throws Exception {
+    ClientToProxyConnection.upgradeCleanupGate = cleanupGate;
+    startOriginAndProxy(true);
+
+    try (Socket socket = connectToProxy()) {
+      sendUpgradeRequest(socket.getOutputStream());
+      assertThat(readUntilEndOfHeaders(socket.getInputStream())).startsWith("HTTP/1.1 101");
+    }
+
+    clientDisconnected.get(10, TimeUnit.SECONDS);
   }
 
   private void startOriginAndProxy(final boolean originSendsFrameRightAfterUpgrade)
       throws IOException {
     origin = new ServerSocket(0);
     originThreads.submit(() -> serveOnce(originSendsFrameRightAfterUpgrade));
-    proxy = DefaultHttpProxyServer.bootstrap().withPort(0).start();
+    proxy =
+        DefaultHttpProxyServer.bootstrap()
+            .withPort(0)
+            .plusActivityTracker(
+                new ActivityTrackerAdapter() {
+                  @Override
+                  public void clientDisconnected(
+                      final FlowContext flowContext, final SSLSession sslSession) {
+                    clientDisconnected.complete(null);
+                  }
+                })
+            .start();
+  }
+
+  private void releaseCleanup() {
+    cleanupGate.complete(null);
   }
 
   private Socket connectToProxy() throws IOException {

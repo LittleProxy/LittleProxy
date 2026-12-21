@@ -56,6 +56,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -843,7 +844,8 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
           .replace(
               MAIN_HANDLER_NAME,
               "pipe-to-server",
-              new WebSocketFramePipeHandler(serverConnection, currentFilters, true));
+              new WebSocketFramePipeHandler(
+                  serverConnection, currentFilters, true, null, this::disconnected));
     }
     removeHandlerIfPresent(HTTP_REQUEST_READ_MONITOR_NAME);
     removeHandlerIfPresent(HTTP_PROXY_DECODER_NAME);
@@ -851,18 +853,18 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
   }
 
   /**
-   * Test hook: how long to defer the cleanup that follows a written 101 Switching Protocols
-   * response, to hold the connection in the state where the response is out but the cleanup has not
-   * run. Always 0 in production.
+   * Test hook: while set and not complete, the cleanup that follows a written 101 Switching
+   * Protocols response waits for it, holding the connection in the state where the response is out
+   * but the cleanup has not run. Always null in production.
    */
-  static volatile long upgradeCleanupDelayMillis = 0;
+  static volatile CompletableFuture<Void> upgradeCleanupGate = null;
 
   private void runAfterUpgradeResponseWritten(final Runnable cleanup) {
-    final long delayMillis = upgradeCleanupDelayMillis;
-    if (delayMillis > 0) {
-      channel.eventLoop().schedule(cleanup, delayMillis, TimeUnit.MILLISECONDS);
-    } else {
+    final CompletableFuture<Void> gate = upgradeCleanupGate;
+    if (gate == null) {
       cleanup.run();
+    } else {
+      gate.whenComplete((result, error) -> channel.eventLoop().execute(cleanup));
     }
   }
 

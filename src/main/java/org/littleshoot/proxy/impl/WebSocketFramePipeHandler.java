@@ -35,28 +35,35 @@ public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
    */
   private final Future<?> sinkReady;
 
+  /** Runs when this channel closes, in place of the connection handler this one replaced. */
+  private final Runnable onChannelInactive;
+
   private final ArrayDeque<Object> held = new ArrayDeque<>();
   private boolean sinkIsReady;
 
   public WebSocketFramePipeHandler(
       final ProxyConnection<?> sink, final HttpFilters filters, final boolean fromClient) {
-    this(sink, filters, fromClient, null);
+    this(sink, filters, fromClient, null, null);
   }
 
   /**
    * @param sinkReady completes when the sink has finished its own HTTP upgrade response and can
    *     carry raw bytes. Until then bytes read here are held, so they cannot overtake that response
    *     or run into the HTTP encoder that is still writing it. If it fails, they are dropped.
+   * @param onChannelInactive run when this channel closes, before the sink is disconnected; used to
+   *     keep the cleanup of the connection handler this one replaced. May be null.
    */
   public WebSocketFramePipeHandler(
       final ProxyConnection<?> sink,
       final HttpFilters filters,
       final boolean fromClient,
-      final Future<?> sinkReady) {
+      final Future<?> sinkReady,
+      final Runnable onChannelInactive) {
     this.sink = requireNonNull(sink, "sink cannot be null");
     this.filters = filters;
     this.fromClient = fromClient;
     this.sinkReady = sinkReady;
+    this.onChannelInactive = onChannelInactive;
     this.sinkIsReady = sinkReady == null;
   }
 
@@ -121,6 +128,13 @@ public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
   @Override
   public void channelInactive(final ChannelHandlerContext ctx) {
     releaseHeld();
+    if (onChannelInactive != null) {
+      try {
+        onChannelInactive.run();
+      } catch (Exception e) {
+        log.error("Failed to clean up after the connection closed", e);
+      }
+    }
     if (!sink.getCurrentState().isDisconnectingOrDisconnected()) {
       sink.disconnect();
     }

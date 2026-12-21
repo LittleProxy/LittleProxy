@@ -2646,7 +2646,8 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
           .replace(
               MAIN_HANDLER_NAME,
               "pipe-to-client",
-              new WebSocketFramePipeHandler(clientConnection, currentFilters, false, clientReady));
+              new WebSocketFramePipeHandler(
+                  clientConnection, currentFilters, false, clientReady, null));
     }
     orderedHandlersToRemove.forEach(this::removeHandlerIfPresent);
     tunneling = true;
