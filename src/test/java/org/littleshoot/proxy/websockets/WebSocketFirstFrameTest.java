@@ -29,7 +29,11 @@ import org.littleshoot.proxy.impl.DefaultHttpProxyServer;
 @Tag("slow-test")
 final class WebSocketFirstFrameTest {
   private static final int ATTEMPTS = 200;
-  private static final byte[] FRAME = "first-frame".getBytes(US_ASCII);
+
+  /** A masked text frame, as a client sends it: "Hello" with the mask 0a0a0a0a. */
+  private static final byte[] FRAME = {
+    (byte) 0x81, (byte) 0x85, 0x0a, 0x0a, 0x0a, 0x0a, 0x42, 0x6f, 0x66, 0x66, 0x65
+  };
 
   private final ExecutorService originThreads = Executors.newCachedThreadPool();
   private HttpProxyServer proxy;

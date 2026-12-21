@@ -803,7 +803,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
                 completeRequestTimeout(completedTimeout);
               }
               if (isSwitchingToWebSocketProtocol) {
-                removeOutboundHttpHandlers();
+                runAfterUpgradeResponseWritten(this::removeOutboundHttpHandlers);
               } else if (ProxyUtils.isLastChunk(filteredhttpObject)) {
                 writeEmptyBuffer();
               }
@@ -836,6 +836,22 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     removeHandlerIfPresent(HTTP_REQUEST_READ_MONITOR_NAME);
     removeHandlerIfPresent(HTTP_PROXY_DECODER_NAME);
     removeHandlerIfPresent(HTTP_DECODER_NAME);
+  }
+
+  /**
+   * Test hook: how long to defer the cleanup that follows a written 101 Switching Protocols
+   * response, to hold the connection in the state where the response is out but the cleanup has not
+   * run. Always 0 in production.
+   */
+  static volatile long upgradeCleanupDelayMillis = 0;
+
+  private void runAfterUpgradeResponseWritten(final Runnable cleanup) {
+    final long delayMillis = upgradeCleanupDelayMillis;
+    if (delayMillis > 0) {
+      channel.eventLoop().schedule(cleanup, delayMillis, TimeUnit.MILLISECONDS);
+    } else {
+      cleanup.run();
+    }
   }
 
   /** Removes the outbound HTTP handlers, once the 101 Switching Protocols response is written. */
