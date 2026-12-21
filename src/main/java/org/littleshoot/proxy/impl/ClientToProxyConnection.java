@@ -19,6 +19,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelPipeline;
+import io.netty.channel.ChannelPromise;
 import io.netty.handler.codec.haproxy.HAProxyMessage;
 import io.netty.handler.codec.haproxy.HAProxyMessageDecoder;
 import io.netty.handler.codec.http.DefaultHttpRequest;
@@ -781,8 +782,10 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
             || (finalResponse && ProxyUtils.isLastChunk(filteredhttpObject));
     RequestTimeout completedTimeout =
         completesRequest ? requestTimeouts.get(currentHttpRequest) : null;
+    final ChannelPromise clientReadyForRawBytes =
+        isSwitchingToWebSocketProtocol ? channel.newPromise() : null;
     if (isSwitchingToWebSocketProtocol) {
-      serverConnection.switchToWebSocketProtocol();
+      serverConnection.switchToWebSocketProtocol(clientReadyForRawBytes);
       // The client may send its first frame as soon as it sees the 101, so stop parsing HTTP
       // before the 101 is written, not after.
       stopParsingHttpForWebSocket(serverConnection);
@@ -803,7 +806,16 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
                 completeRequestTimeout(completedTimeout);
               }
               if (isSwitchingToWebSocketProtocol) {
-                runAfterUpgradeResponseWritten(this::removeOutboundHttpHandlers);
+                runAfterUpgradeResponseWritten(
+                    () -> {
+                      removeOutboundHttpHandlers();
+                      // only now may what the server sent after its 101 follow ours
+                      if (l.isSuccess()) {
+                        clientReadyForRawBytes.trySuccess();
+                      } else {
+                        clientReadyForRawBytes.tryFailure(l.cause());
+                      }
+                    });
               } else if (ProxyUtils.isLastChunk(filteredhttpObject)) {
                 writeEmptyBuffer();
               }

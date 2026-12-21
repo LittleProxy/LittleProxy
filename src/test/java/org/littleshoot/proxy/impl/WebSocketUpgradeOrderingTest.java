@@ -56,32 +56,12 @@ final class WebSocketUpgradeOrderingTest {
   @Timeout(20)
   void firstFrameIsForwardedWhileTheUpgradeFollowUpIsStillPending() throws Exception {
     ClientToProxyConnection.upgradeCleanupDelayMillis = 1000;
-    origin = new ServerSocket(0);
-    originThreads.submit(this::serveOnce);
-    proxy = DefaultHttpProxyServer.bootstrap().withPort(0).start();
-    final String target = "127.0.0.1:" + origin.getLocalPort();
+    startOriginAndProxy(false);
 
-    try (Socket socket =
-        new Socket(proxy.getListenAddress().getHostString(), proxy.getListenAddress().getPort())) {
-      socket.setSoTimeout(10000);
+    try (Socket socket = connectToProxy()) {
       final OutputStream out = socket.getOutputStream();
-      out.write(
-          ("GET http://"
-                  + target
-                  + "/websocket HTTP/1.1\r\n"
-                  + "Host: "
-                  + target
-                  + "\r\n"
-                  + "Upgrade: websocket\r\n"
-                  + "Connection: Upgrade\r\n"
-                  + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                  + "Sec-WebSocket-Version: 13\r\n"
-                  + "\r\n")
-              .getBytes(US_ASCII));
-      out.flush();
-
-      final InputStream in = socket.getInputStream();
-      assertThat(readUntilEndOfHeaders(in)).startsWith("HTTP/1.1 101");
+      sendUpgradeRequest(out);
+      assertThat(readUntilEndOfHeaders(socket.getInputStream())).startsWith("HTTP/1.1 101");
 
       out.write(FRAME);
       out.flush();
@@ -90,8 +70,63 @@ final class WebSocketUpgradeOrderingTest {
     }
   }
 
-  /** Completes the WebSocket handshake, then records the first frame it receives. */
-  private void serveOnce() {
+  /**
+   * The origin may send a frame right after its 101. It must reach the client after the proxy's own
+   * 101, and not run into the HTTP encoder that is still writing that response.
+   */
+  @Test
+  @Timeout(20)
+  void frameSentByTheOriginRightAfterTheUpgradeIsForwardedOnceTheUpgradeResponseIsWritten()
+      throws Exception {
+    ClientToProxyConnection.upgradeCleanupDelayMillis = 500;
+    startOriginAndProxy(true);
+
+    try (Socket socket = connectToProxy()) {
+      sendUpgradeRequest(socket.getOutputStream());
+      final InputStream in = socket.getInputStream();
+
+      assertThat(readUntilEndOfHeaders(in)).startsWith("HTTP/1.1 101");
+      assertThat(in.readNBytes(FRAME.length)).isEqualTo(FRAME);
+    }
+  }
+
+  private void startOriginAndProxy(final boolean originSendsFrameRightAfterUpgrade)
+      throws IOException {
+    origin = new ServerSocket(0);
+    originThreads.submit(() -> serveOnce(originSendsFrameRightAfterUpgrade));
+    proxy = DefaultHttpProxyServer.bootstrap().withPort(0).start();
+  }
+
+  private Socket connectToProxy() throws IOException {
+    final Socket socket =
+        new Socket(proxy.getListenAddress().getHostString(), proxy.getListenAddress().getPort());
+    socket.setSoTimeout(10000);
+    return socket;
+  }
+
+  private void sendUpgradeRequest(final OutputStream out) throws IOException {
+    final String target = "127.0.0.1:" + origin.getLocalPort();
+    out.write(
+        ("GET http://"
+                + target
+                + "/websocket HTTP/1.1\r\n"
+                + "Host: "
+                + target
+                + "\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                + "Sec-WebSocket-Version: 13\r\n"
+                + "\r\n")
+            .getBytes(US_ASCII));
+    out.flush();
+  }
+
+  /**
+   * Completes the WebSocket handshake, optionally sends a frame straight after it, then records the
+   * first frame it receives.
+   */
+  private void serveOnce(final boolean sendFrameRightAfterUpgrade) {
     try (Socket socket = origin.accept()) {
       socket.setSoTimeout(10000);
       final InputStream in = socket.getInputStream();
@@ -105,7 +140,13 @@ final class WebSocketUpgradeOrderingTest {
                   + "\r\n")
               .getBytes(US_ASCII));
       out.flush();
-      frameReceivedByOrigin.complete(in.readNBytes(FRAME.length));
+      if (sendFrameRightAfterUpgrade) {
+        out.write(FRAME);
+        out.flush();
+        in.read(); // stay open until the client is done
+      } else {
+        frameReceivedByOrigin.complete(in.readNBytes(FRAME.length));
+      }
     } catch (IOException e) {
       frameReceivedByOrigin.completeExceptionally(e);
     }

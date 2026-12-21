@@ -6,6 +6,10 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.handler.codec.http.HttpContent;
+import io.netty.util.ReferenceCountUtil;
+import io.netty.util.concurrent.Future;
+import java.util.ArrayDeque;
 import java.util.function.Supplier;
 import org.littleshoot.proxy.HttpFilters;
 import org.slf4j.Logger;
@@ -25,15 +29,82 @@ public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
   private final HttpFilters filters;
   private final boolean fromClient;
 
+  /**
+   * Completes once the sink may be written to as a raw pipe, or null if it always may. Until then,
+   * what arrives is held back, in order. Only touched on this handler's event loop.
+   */
+  private final Future<?> sinkReady;
+
+  private final ArrayDeque<Object> held = new ArrayDeque<>();
+  private boolean sinkIsReady;
+
   public WebSocketFramePipeHandler(
       final ProxyConnection<?> sink, final HttpFilters filters, final boolean fromClient) {
+    this(sink, filters, fromClient, null);
+  }
+
+  /**
+   * @param sinkReady completes when the sink has finished its own HTTP upgrade response and can
+   *     carry raw bytes. Until then bytes read here are held, so they cannot overtake that response
+   *     or run into the HTTP encoder that is still writing it. If it fails, they are dropped.
+   */
+  public WebSocketFramePipeHandler(
+      final ProxyConnection<?> sink,
+      final HttpFilters filters,
+      final boolean fromClient,
+      final Future<?> sinkReady) {
     this.sink = requireNonNull(sink, "sink cannot be null");
     this.filters = filters;
     this.fromClient = fromClient;
+    this.sinkReady = sinkReady;
+    this.sinkIsReady = sinkReady == null;
+  }
+
+  @Override
+  public void handlerAdded(final ChannelHandlerContext ctx) {
+    if (sinkReady != null) {
+      sinkReady.addListener(
+          done -> ctx.executor().execute(() -> sinkSettled(ctx, done.isSuccess())));
+    }
+  }
+
+  @Override
+  public void handlerRemoved(final ChannelHandlerContext ctx) {
+    releaseHeld();
+  }
+
+  private void sinkSettled(final ChannelHandlerContext ctx, final boolean success) {
+    sinkIsReady = true;
+    if (!success) {
+      releaseHeld();
+      return;
+    }
+    for (Object msg = held.poll(); msg != null; msg = held.poll()) {
+      forward(msg);
+    }
+  }
+
+  private void releaseHeld() {
+    for (Object msg = held.poll(); msg != null; msg = held.poll()) {
+      ReferenceCountUtil.release(msg);
+    }
   }
 
   @Override
   public void channelRead(final ChannelHandlerContext ctx, final Object msg) {
+    if (sinkReady != null && msg instanceof HttpContent) {
+      // The empty last chunk that follows the 101 response: nothing for a raw pipe to carry.
+      ReferenceCountUtil.release(msg);
+      return;
+    }
+    if (sinkIsReady) {
+      forward(msg);
+    } else {
+      held.add(msg);
+    }
+  }
+
+  private void forward(final Object msg) {
     if (filters != null && msg instanceof ByteBuf) {
       try {
         filters.webSocketFrameReceived(new WebSocketFrameBytes((ByteBuf) msg), fromClient);
@@ -49,6 +120,7 @@ public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
 
   @Override
   public void channelInactive(final ChannelHandlerContext ctx) {
+    releaseHeld();
     if (!sink.getCurrentState().isDisconnectingOrDisconnected()) {
       sink.disconnect();
     }
