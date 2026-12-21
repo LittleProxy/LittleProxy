@@ -182,7 +182,10 @@ class Issue71NonSslConnectTest {
       LOG.info("Tunneled HTTP response: {}", tunnelResponse);
 
       String tunnelResponseStr = tunnelResponse.toString();
-      assertThat(tunnelResponseStr)
+      // Only the status line: other headers (e.g. "via", which carries the host name) can contain
+      // "502" by chance.
+      String statusLine = tunnelResponseStr.lines().findFirst().orElse("");
+      assertThat(statusLine)
           .as(
               "Tunneled HTTP request should return a valid response from the non-SSL server, "
                   + "not a 502 Bad Gateway or SSL error")
