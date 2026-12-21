@@ -2624,6 +2624,15 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   }
 
   void switchToWebSocketProtocol() {
+    switchToWebSocketProtocol(null);
+  }
+
+  /**
+   * @param clientReady completes once the client connection has written the 101 response and is
+   *     ready for raw bytes; what the server sends before that is held back. Null if the client
+   *     connection is ready already.
+   */
+  void switchToWebSocketProtocol(final Future<?> clientReady) {
     final List<String> orderedHandlersToRemove =
         Arrays.asList(
             HTTP_REQUEST_WRITTEN_MONITOR_NAME,
@@ -2637,7 +2646,8 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
           .replace(
               MAIN_HANDLER_NAME,
               "pipe-to-client",
-              new WebSocketFramePipeHandler(clientConnection, currentFilters, false));
+              new WebSocketFramePipeHandler(
+                  clientConnection, currentFilters, false, clientReady, null));
     }
     orderedHandlersToRemove.forEach(this::removeHandlerIfPresent);
     tunneling = true;

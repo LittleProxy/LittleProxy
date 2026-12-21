@@ -19,6 +19,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelPipeline;
+import io.netty.channel.ChannelPromise;
 import io.netty.handler.codec.haproxy.HAProxyMessage;
 import io.netty.handler.codec.haproxy.HAProxyMessageDecoder;
 import io.netty.handler.codec.http.DefaultHttpRequest;
@@ -48,7 +49,6 @@ import java.net.UnknownHostException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -56,6 +56,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -782,8 +783,13 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
             || (finalResponse && ProxyUtils.isLastChunk(filteredhttpObject));
     RequestTimeout completedTimeout =
         completesRequest ? requestTimeouts.get(currentHttpRequest) : null;
+    final ChannelPromise clientReadyForRawBytes =
+        isSwitchingToWebSocketProtocol ? channel.newPromise() : null;
     if (isSwitchingToWebSocketProtocol) {
-      serverConnection.switchToWebSocketProtocol();
+      serverConnection.switchToWebSocketProtocol(clientReadyForRawBytes);
+      // The client may send its first frame as soon as it sees the 101, so stop parsing HTTP
+      // before the 101 is written, not after.
+      stopParsingHttpForWebSocket(serverConnection);
     }
     if (filteredhttpObject instanceof HttpResponse && requestId != null) {
       // Pair this response object with its request's ID so the response written monitor reports
@@ -801,7 +807,16 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
                 completeRequestTimeout(completedTimeout);
               }
               if (isSwitchingToWebSocketProtocol) {
-                switchToWebSocketProtocol(serverConnection);
+                runAfterUpgradeResponseWritten(
+                    () -> {
+                      removeOutboundHttpHandlers();
+                      // only now may what the server sent after its 101 follow ours
+                      if (l.isSuccess()) {
+                        clientReadyForRawBytes.trySuccess();
+                      } else {
+                        clientReadyForRawBytes.tryFailure(l.cause());
+                      }
+                    });
               } else if (ProxyUtils.isLastChunk(filteredhttpObject)) {
                 writeEmptyBuffer();
               }
@@ -816,23 +831,47 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     ReferenceCountUtil.release(currentRequest.getAndSet(null));
   }
 
-  private void switchToWebSocketProtocol(final ProxyToServerConnection serverConnection) {
-    final List<String> orderedHandlersToRemove =
-        Arrays.asList(
-            HTTP_REQUEST_READ_MONITOR_NAME,
-            HTTP_RESPONSE_WRITTEN_MONITOR_NAME,
-            HTTP_PROXY_DECODER_NAME,
-            HTTP_ENCODER_NAME,
-            HTTP_DECODER_NAME);
+  /**
+   * Hands the inbound side of the client channel over to a raw WebSocket pipe. Must run before the
+   * 101 Switching Protocols response is written: the client may send its first frame as soon as it
+   * receives that response, and the HTTP decoder would reject it. Bytes the decoder has already
+   * buffered are passed on to the pipe handler when the decoder is removed.
+   */
+  private void stopParsingHttpForWebSocket(final ProxyToServerConnection serverConnection) {
     if (channel.pipeline().get(MAIN_HANDLER_NAME) != null) {
       channel
           .pipeline()
           .replace(
               MAIN_HANDLER_NAME,
               "pipe-to-server",
-              new WebSocketFramePipeHandler(serverConnection, currentFilters, true));
+              new WebSocketFramePipeHandler(
+                  serverConnection, currentFilters, true, null, this::disconnected));
     }
-    orderedHandlersToRemove.forEach(this::removeHandlerIfPresent);
+    removeHandlerIfPresent(HTTP_REQUEST_READ_MONITOR_NAME);
+    removeHandlerIfPresent(HTTP_PROXY_DECODER_NAME);
+    removeHandlerIfPresent(HTTP_DECODER_NAME);
+  }
+
+  /**
+   * Test hook: while set and not complete, the cleanup that follows a written 101 Switching
+   * Protocols response waits for it, holding the connection in the state where the response is out
+   * but the cleanup has not run. Always null in production.
+   */
+  static volatile CompletableFuture<Void> upgradeCleanupGate = null;
+
+  private void runAfterUpgradeResponseWritten(final Runnable cleanup) {
+    final CompletableFuture<Void> gate = upgradeCleanupGate;
+    if (gate == null) {
+      cleanup.run();
+    } else {
+      gate.whenComplete((result, error) -> channel.eventLoop().execute(cleanup));
+    }
+  }
+
+  /** Removes the outbound HTTP handlers, once the 101 Switching Protocols response is written. */
+  private void removeOutboundHttpHandlers() {
+    removeHandlerIfPresent(HTTP_RESPONSE_WRITTEN_MONITOR_NAME);
+    removeHandlerIfPresent(HTTP_ENCODER_NAME);
   }
 
   /* *************************************************************************
