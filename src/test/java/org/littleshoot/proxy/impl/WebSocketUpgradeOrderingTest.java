@@ -43,6 +43,7 @@ final class WebSocketUpgradeOrderingTest {
   private final ExecutorService originThreads = Executors.newCachedThreadPool();
   private final CompletableFuture<byte[]> frameReceivedByOrigin = new CompletableFuture<>();
   private final CompletableFuture<Void> cleanupGate = new CompletableFuture<>();
+  private final CompletableFuture<Void> originSentFrame = new CompletableFuture<>();
   private final CompletableFuture<Void> clientDisconnected = new CompletableFuture<>();
   private HttpProxyServer proxy;
   private ServerSocket origin;
@@ -81,8 +82,9 @@ final class WebSocketUpgradeOrderingTest {
   }
 
   /**
-   * The origin may send a frame right after its 101. It must reach the client after the proxy's own
-   * 101, and not run into the HTTP encoder that is still writing that response.
+   * The origin may send a frame right after its 101, and even close right after it. The frame must
+   * reach the client after the proxy's own 101, and not run into the HTTP encoder that is still
+   * writing that response; and closing the origin must not lose it.
    */
   @Test
   @Timeout(20)
@@ -96,7 +98,8 @@ final class WebSocketUpgradeOrderingTest {
       final InputStream in = socket.getInputStream();
       assertThat(readUntilEndOfHeaders(in)).startsWith("HTTP/1.1 101");
 
-      // held back while the cleanup is pending
+      // the origin has sent its frame and closed; give the proxy time to process both
+      originSentFrame.get(10, TimeUnit.SECONDS);
       socket.setSoTimeout(500);
       assertThatThrownBy(() -> in.readNBytes(FRAME.length))
           .isInstanceOf(SocketTimeoutException.class);
@@ -104,6 +107,7 @@ final class WebSocketUpgradeOrderingTest {
       socket.setSoTimeout(10000);
       releaseCleanup();
       assertThat(in.readNBytes(FRAME.length)).isEqualTo(FRAME);
+      assertThat(in.read()).as("end of stream once the origin has gone").isEqualTo(-1);
     }
   }
 
@@ -190,7 +194,8 @@ final class WebSocketUpgradeOrderingTest {
       if (sendFrameRightAfterUpgrade) {
         out.write(FRAME);
         out.flush();
-        in.read(); // stay open until the client is done
+        originSentFrame.complete(null);
+        // and close, as an origin that has nothing more to say may
       } else {
         frameReceivedByOrigin.complete(in.readNBytes(FRAME.length));
       }

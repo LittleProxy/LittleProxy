@@ -40,6 +40,10 @@ public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
 
   private final ArrayDeque<Object> held = new ArrayDeque<>();
   private boolean sinkIsReady;
+  private boolean sinkFailed;
+
+  /** This channel closed while frames were still held: finish closing once they are settled. */
+  private boolean closedWhileHeld;
 
   public WebSocketFramePipeHandler(
       final ProxyConnection<?> sink, final HttpFilters filters, final boolean fromClient) {
@@ -77,17 +81,26 @@ public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
 
   @Override
   public void handlerRemoved(final ChannelHandlerContext ctx) {
-    releaseHeld();
+    // Netty removes the handlers of a closed channel. What is held when the origin closed is
+    // still owed to the client, so sinkSettled() decides what becomes of it.
+    if (!closedWhileHeld) {
+      releaseHeld();
+    }
   }
 
   private void sinkSettled(final ChannelHandlerContext ctx, final boolean success) {
     sinkIsReady = true;
-    if (!success) {
+    sinkFailed = !success;
+    if (success) {
+      for (Object msg = held.poll(); msg != null; msg = held.poll()) {
+        forward(msg);
+      }
+    } else {
       releaseHeld();
-      return;
     }
-    for (Object msg = held.poll(); msg != null; msg = held.poll()) {
-      forward(msg);
+    if (closedWhileHeld) {
+      closedWhileHeld = false;
+      channelClosed();
     }
   }
 
@@ -104,7 +117,9 @@ public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
       ReferenceCountUtil.release(msg);
       return;
     }
-    if (sinkIsReady) {
+    if (sinkFailed) {
+      ReferenceCountUtil.release(msg);
+    } else if (sinkIsReady) {
       forward(msg);
     } else {
       held.add(msg);
@@ -127,6 +142,16 @@ public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
 
   @Override
   public void channelInactive(final ChannelHandlerContext ctx) {
+    if (!sinkIsReady) {
+      // The origin may have sent a last frame and closed. Disconnecting the sink now would lose
+      // what is held, so close once the sink has settled and the frames have been forwarded.
+      closedWhileHeld = true;
+      return;
+    }
+    channelClosed();
+  }
+
+  private void channelClosed() {
     releaseHeld();
     if (onChannelInactive != null) {
       try {
