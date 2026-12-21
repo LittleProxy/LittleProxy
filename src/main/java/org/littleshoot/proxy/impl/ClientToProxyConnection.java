@@ -297,8 +297,29 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    * Reading
    **************************************************************************/
 
+  /** Most recent request target, independent of the operational upstream connection pointer. */
+  @Nullable private volatile String logTarget;
+
+  @Override
+  @Nullable
+  protected String getLogTarget() {
+    return logTarget;
+  }
+
+  @Override
+  protected void read(Object msg) {
+    // Refresh before the base class logs the message, so that line names the new request's target.
+    if (msg instanceof HttpRequest && !isTunneling()) {
+      logTarget = identifyHostAndPort((HttpRequest) msg);
+    }
+    super.read(msg);
+  }
+
   @Override
   ConnectionState readHTTPInitial(HttpRequest httpRequest) {
+    // Refresh before authentication, decoder errors, or filters can reject the request, so a
+    // rejected keep-alive request does not keep the previous target in its log lines.
+    logTarget = identifyHostAndPort(httpRequest);
     LOG.debug("Received raw request: {}", httpRequest);
 
     // Earliest point to report connected for connections with no PROXY header (guarded; no-op if
