@@ -1,8 +1,15 @@
 # Release Notes
 
-- 2.13.0 (unreleased)
+- 2.13.0 (unreleased, https://github.com/LittleProxy/LittleProxy/milestone/57?closed=1)
   - report `HttpFilters#proxyToServerConnectionSucceeded()` and `proxyToServerConnectionFailed()` for `CONNECT` requests too (direct tunnels and `CONNECT` through a chained proxy), always to the filters of the request that started the connection. Behaviour change: filters on `CONNECT` requests now receive these callbacks, which they never did before, and a filter that aborts the `CONNECT` handshake by returning `null` from `serverToProxyResponse()` is now reported as a failure. An exception thrown by these callbacks during `CONNECT` negotiation is logged and ignored instead of closing the connection (#814) (#890)
   - add connection `id`, `side` (`client`/`upstream`) and the target `host[:port]` to core connection log messages; credentials, paths and queries are never logged (#814) (#890)
+  - add `ProxyAuthenticator#authenticate(String, String, HttpRequest)` (default method, delegates to the two-argument one) so that authenticators can decide based on the request, e.g. target host or headers; a rejection results in `407` (#888)
+  - report the cause to `ChainedProxy#connectionFailed()` when a chained proxy rejects `CONNECT` (non-2xx status) or a SOCKS4/SOCKS5 handshake fails (rejected connect, unacceptable auth method, failed password auth, unexpected reply); it used to be `null`. Malformed `CONNECT` responses from a chained proxy are rejected (#888)
+  - #819 respond 502 and resume reading from the client when the upstream server drops the connection before responding (typically during large request uploads), instead of leaving the client, and the next request on its keep-alive connection, hanging
+  - fix MITM through a chained proxy hanging when the `CONNECT` request is ref-counted (#887)
+  - release the initial request at most once, also when a connection retry cannot be set up (#811) (#889)
+  - fix WebSocket frames sent right after the `101 Switching Protocols` handshake (by the client or by the origin server) being rejected or lost (#892)
+  - update Netty to 4.2.22.Final (#882) and Jackson to 2.23.1 (#886)
 
 - 2.12.0 (08.12.2026, https://github.com/LittleProxy/LittleProxy/milestone/56?closed=1)
   - #55 add per-request timeout -- see `HttpFilters#requestTimeout()` (#876) (#877)
