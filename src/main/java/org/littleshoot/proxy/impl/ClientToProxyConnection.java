@@ -48,7 +48,6 @@ import java.net.UnknownHostException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -784,6 +783,9 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
         completesRequest ? requestTimeouts.get(currentHttpRequest) : null;
     if (isSwitchingToWebSocketProtocol) {
       serverConnection.switchToWebSocketProtocol();
+      // The client may send its first frame as soon as it sees the 101, so stop parsing HTTP
+      // before the 101 is written, not after.
+      stopParsingHttpForWebSocket(serverConnection);
     }
     if (filteredhttpObject instanceof HttpResponse && requestId != null) {
       // Pair this response object with its request's ID so the response written monitor reports
@@ -801,7 +803,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
                 completeRequestTimeout(completedTimeout);
               }
               if (isSwitchingToWebSocketProtocol) {
-                switchToWebSocketProtocol(serverConnection);
+                removeOutboundHttpHandlers();
               } else if (ProxyUtils.isLastChunk(filteredhttpObject)) {
                 writeEmptyBuffer();
               }
@@ -816,14 +818,13 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
     ReferenceCountUtil.release(currentRequest.getAndSet(null));
   }
 
-  private void switchToWebSocketProtocol(final ProxyToServerConnection serverConnection) {
-    final List<String> orderedHandlersToRemove =
-        Arrays.asList(
-            HTTP_REQUEST_READ_MONITOR_NAME,
-            HTTP_RESPONSE_WRITTEN_MONITOR_NAME,
-            HTTP_PROXY_DECODER_NAME,
-            HTTP_ENCODER_NAME,
-            HTTP_DECODER_NAME);
+  /**
+   * Hands the inbound side of the client channel over to a raw WebSocket pipe. Must run before the
+   * 101 Switching Protocols response is written: the client may send its first frame as soon as it
+   * receives that response, and the HTTP decoder would reject it. Bytes the decoder has already
+   * buffered are passed on to the pipe handler when the decoder is removed.
+   */
+  private void stopParsingHttpForWebSocket(final ProxyToServerConnection serverConnection) {
     if (channel.pipeline().get(MAIN_HANDLER_NAME) != null) {
       channel
           .pipeline()
@@ -832,7 +833,15 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
               "pipe-to-server",
               new WebSocketFramePipeHandler(serverConnection, currentFilters, true));
     }
-    orderedHandlersToRemove.forEach(this::removeHandlerIfPresent);
+    removeHandlerIfPresent(HTTP_REQUEST_READ_MONITOR_NAME);
+    removeHandlerIfPresent(HTTP_PROXY_DECODER_NAME);
+    removeHandlerIfPresent(HTTP_DECODER_NAME);
+  }
+
+  /** Removes the outbound HTTP handlers, once the 101 Switching Protocols response is written. */
+  private void removeOutboundHttpHandlers() {
+    removeHandlerIfPresent(HTTP_RESPONSE_WRITTEN_MONITOR_NAME);
+    removeHandlerIfPresent(HTTP_ENCODER_NAME);
   }
 
   /* *************************************************************************
