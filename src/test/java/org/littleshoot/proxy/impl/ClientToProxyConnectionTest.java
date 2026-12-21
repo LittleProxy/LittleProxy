@@ -13,10 +13,15 @@ import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.DefaultHttpContent;
 import io.netty.handler.codec.http.DefaultHttpRequest;
+import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpObject;
 import io.netty.handler.codec.http.HttpRequest;
+import io.netty.handler.codec.http.HttpResponse;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.util.ReferenceCounted;
 import java.io.IOException;
@@ -30,7 +35,9 @@ import org.junit.jupiter.api.Test;
 import org.littleshoot.proxy.ActivityTracker;
 import org.littleshoot.proxy.HostResolver;
 import org.littleshoot.proxy.HttpFilters;
+import org.littleshoot.proxy.HttpFiltersAdapter;
 import org.littleshoot.proxy.HttpFiltersSource;
+import org.littleshoot.proxy.HttpFiltersSourceAdapter;
 
 class ClientToProxyConnectionTest {
 
@@ -45,6 +52,48 @@ class ClientToProxyConnectionTest {
     when(proxyServer.getActivityTrackers()).thenReturn(List.of(trackers));
 
     return new ClientToProxyConnection(proxyServer, null, false, mock(ChannelPipeline.class), null);
+  }
+
+  @Test
+  void logTargetIsUpdatedOnEveryRequest() {
+    ClientToProxyConnection connection = createConnection();
+    // short-circuit every request, so none is forwarded to an upstream server
+    when(proxyServer.getFiltersSource())
+        .thenReturn(
+            new HttpFiltersSourceAdapter() {
+              @Override
+              public HttpFilters filterRequest(HttpRequest request, ChannelHandlerContext ctx) {
+                return new HttpFiltersAdapter(request, ctx) {
+                  @Override
+                  public HttpResponse clientToProxyRequest(HttpObject object) {
+                    return new DefaultFullHttpResponse(
+                        HttpVersion.HTTP_1_1, HttpResponseStatus.FORBIDDEN);
+                  }
+                };
+              }
+            });
+    EmbeddedChannel channel = new EmbeddedChannel(connection);
+    assertThat(connection.getLogTarget()).isNull();
+
+    connection.readHTTPInitial(
+        new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "http://first.test/old"));
+    assertThat(connection.getLogTarget()).isEqualTo("first.test");
+
+    // reading a message (which logs it) already sees the new request's target
+    connection.read(
+        new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "http://read.test/x"));
+    assertThat(connection.getLogTarget()).isEqualTo("read.test");
+
+    connection.readHTTPInitial(
+        new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "http://second.test:8080/x"));
+    assertThat(connection.getLogTarget()).isEqualTo("second.test:8080");
+
+    DefaultHttpRequest relative =
+        new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/origin-form");
+    relative.headers().set(HttpHeaderNames.HOST, "third.test:8081");
+    connection.readHTTPInitial(relative);
+    assertThat(connection.getLogTarget()).isEqualTo("third.test:8081");
+    channel.finishAndReleaseAll();
   }
 
   @Test

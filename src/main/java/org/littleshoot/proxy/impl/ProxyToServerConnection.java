@@ -1390,6 +1390,16 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     return remoteAddress;
   }
 
+  @Override
+  protected String getLogTarget() {
+    return serverHostAndPort;
+  }
+
+  @Override
+  protected String getLogSide() {
+    return "upstream";
+  }
+
   public String getServerHostAndPort() {
     return serverHostAndPort;
   }

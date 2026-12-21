@@ -97,6 +97,17 @@ abstract class ProxyConnection<I extends HttpObject> extends SimpleChannelInboun
     this.runsAsSslClient = runsAsSslClient;
   }
 
+  /** The current target authority ({@code host[:port]}), if known; never a request URI or body. */
+  @Nullable
+  protected String getLogTarget() {
+    return null;
+  }
+
+  /** Which side of the proxy this connection is on, for log messages. */
+  protected String getLogSide() {
+    return "client";
+  }
+
   public String getId() {
     return connectionId;
   }
