@@ -186,6 +186,65 @@ final class ProxyToServerConnectionTest {
     assertThat(pooled.isManagedByPool()).isTrue();
   }
 
+  @ParameterizedTest
+  @CsvSource({"CONNECTING", "HANDSHAKING", "NEGOTIATING_CONNECT", "AWAITING_CONNECT_OK"})
+  @DisplayName("finishing a connection flow in any flow state reports success exactly once")
+  void finishingConnectionFlowReportsSuccess(ConnectionState flowState) throws Exception {
+    ProxyToServerConnection connection = createConnection();
+    connection.become(flowState);
+
+    connection.become(ConnectionState.AWAITING_INITIAL);
+    connection.become(ConnectionState.AWAITING_CHUNK);
+    connection.become(ConnectionState.AWAITING_INITIAL);
+
+    verify(filters).proxyToServerConnectionSucceeded(connection.ctx);
+    verify(filters, never()).proxyToServerConnectionFailed();
+  }
+
+  @ParameterizedTest
+  @CsvSource({"CONNECTING", "HANDSHAKING", "NEGOTIATING_CONNECT", "AWAITING_CONNECT_OK"})
+  @DisplayName("failing a connection flow in any flow state reports failure")
+  void failingConnectionFlowReportsFailure(ConnectionState flowState) throws Exception {
+    ProxyToServerConnection connection = createConnection();
+    connection.become(flowState);
+
+    connection.become(ConnectionState.DISCONNECTED);
+
+    verify(filters).proxyToServerConnectionFailed();
+    verify(filters, never()).proxyToServerConnectionSucceeded(connection.ctx);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"NEGOTIATING_CONNECT", "AWAITING_CONNECT_OK"})
+  @DisplayName("a throwing filter does not break CONNECT negotiation callbacks")
+  void throwingFilterDoesNotBreakConnectNegotiation(ConnectionState state) throws Exception {
+    ProxyToServerConnection connection = createConnection();
+    doThrow(new IllegalStateException("boom"))
+        .when(filters)
+        .proxyToServerConnectionSucceeded(any());
+    doThrow(new IllegalStateException("boom")).when(filters).proxyToServerConnectionFailed();
+
+    connection.become(state);
+    connection.become(ConnectionState.AWAITING_INITIAL);
+    assertThat(connection.getCurrentState()).isEqualTo(ConnectionState.AWAITING_INITIAL);
+
+    ProxyToServerConnection failing = createConnection();
+    failing.become(state);
+    failing.become(ConnectionState.DISCONNECTED);
+    assertThat(failing.getCurrentState()).isEqualTo(ConnectionState.DISCONNECTED);
+  }
+
+  @Test
+  @DisplayName("disconnecting an established connection is not reported as a failure")
+  void disconnectingEstablishedConnectionIsNotAFailure() throws Exception {
+    ProxyToServerConnection connection = createConnection();
+    connection.become(ConnectionState.AWAITING_INITIAL);
+
+    connection.become(ConnectionState.DISCONNECTED);
+
+    verify(filters, never()).proxyToServerConnectionFailed();
+  }
+
   @Test
   @DisplayName("an idle timeout on an established connection notifies the client")
   void timedOutWhenNotConnectingNotifiesClient() throws Exception {

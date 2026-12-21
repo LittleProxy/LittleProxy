@@ -1,5 +1,8 @@
 # Release Notes
 
+- 2.13.0 (unreleased)
+  - report `HttpFilters#proxyToServerConnectionSucceeded()` and `proxyToServerConnectionFailed()` for `CONNECT` requests too (direct tunnels and `CONNECT` through a chained proxy), always to the filters of the request that started the connection. Behaviour change: filters on `CONNECT` requests now receive these callbacks, which they never did before, and a filter that aborts the `CONNECT` handshake by returning `null` from `serverToProxyResponse()` is now reported as a failure. An exception thrown by these callbacks during `CONNECT` negotiation is logged and ignored instead of closing the connection (#814) (#890)
+
 - 2.12.0 (08.12.2026, https://github.com/LittleProxy/LittleProxy/milestone/56?closed=1)
   - #55 add per-request timeout -- see `HttpFilters#requestTimeout()` (#876) (#877)
   - #51 allow buffering only selected requests -- see `HttpFiltersSource#shouldBufferRequest()` (#873)

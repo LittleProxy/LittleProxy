@@ -171,11 +171,18 @@ public interface HttpFilters {
   /** Informs filter that proxy to server ssl handshake is initiating. */
   void proxyToServerConnectionSSLHandshakeStarted();
 
-  /** Informs filter that proxy to server connection has failed. */
+  /**
+   * Informs filter that proxy to server connection has failed. Reported for any step of
+   * establishing the connection, including an HTTP {@code CONNECT} handshake with a chained proxy,
+   * and when a filter aborts that handshake by returning null from {@code serverToProxyResponse}.
+   */
   void proxyToServerConnectionFailed();
 
   /**
-   * Informs filter that proxy to server connection has succeeded.
+   * Informs filter that proxy to server connection has succeeded. Also reported for {@code CONNECT}
+   * requests, once the connection flow completes: the tunnel (or {@code CONNECT} handshake with a
+   * chained proxy) is established, or the client-side MITM handshake finishes. It is not reported
+   * when an already established pooled connection is reused without any new connection flow.
    *
    * @param serverCtx the {@link io.netty.channel.ChannelHandlerContext} used to connect to the
    *     server

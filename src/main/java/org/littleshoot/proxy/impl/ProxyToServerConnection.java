@@ -9,6 +9,7 @@ import static org.littleshoot.proxy.impl.ConnectionState.CONNECTING;
 import static org.littleshoot.proxy.impl.ConnectionState.DISCONNECTED;
 import static org.littleshoot.proxy.impl.ConnectionState.DISCONNECT_REQUESTED;
 import static org.littleshoot.proxy.impl.ConnectionState.HANDSHAKING;
+import static org.littleshoot.proxy.impl.ConnectionState.NEGOTIATING_CONNECT;
 
 import com.google.common.net.HostAndPort;
 import com.google.errorprone.annotations.CheckReturnValue;
@@ -222,6 +223,13 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   @Nullable private volatile HttpFilters initialRequestFilters;
 
   /**
+   * The filters of the request that last started a connection flow. Unlike {@link
+   * #initialRequestFilters} it is not cleared when a failed attempt gives up, so the failure is
+   * still reported to the filters that were told the connection started.
+   */
+  @Nullable private volatile HttpFilters flowOwnerFilters;
+
+  /**
    * The identifier of {@link #initialRequest}, captured together with {@link
    * #initialRequestFilters} and, like them, kept across connection retries.
    */
@@ -260,6 +268,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    */
   void setInitialRequestFilters(@Nullable HttpFilters filters) {
     this.initialRequestFilters = filters;
+    this.flowOwnerFilters = filters;
   }
 
   /**
@@ -671,6 +680,11 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
         HttpObject filteredHttpObject = currentFilters.serverToProxyResponse(httpObject);
         if (filteredHttpObject == null) {
           LOG.debug("Filter returned null, forcing disconnect");
+          try {
+            flowFilters().proxyToServerConnectionFailed();
+          } catch (Exception e) {
+            LOG.error("Filter failed in proxyToServerConnectionFailed", e);
+          }
           become(DISCONNECT_REQUESTED);
           // Terminate the attempt explicitly. DISCONNECT_REQUESTED is not a connecting state, so a
           // later disconnected() will not settle the flow, and nothing else would ever release the
@@ -905,6 +919,7 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       // on a chained-proxy/SSL retry it is called again with the same initial request while a
       // pipelined request may already have switched currentFilters.
       this.initialRequestFilters = filters;
+      this.flowOwnerFilters = filters;
       this.initialRequestId = requestId;
       connectAndWrite((HttpRequest) msg);
       return getClientConnection().channel.newSucceededFuture();
@@ -1126,24 +1141,59 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
    * Lifecycle
    **************************************************************************/
 
+  private static boolean isConnectNegotiation(ConnectionState state) {
+    return state == NEGOTIATING_CONNECT || state == AWAITING_CONNECT_OK;
+  }
+
+  /**
+   * The filters of the request that started the connection flow. Another client may have borrowed
+   * the connection while it was connecting, which replaces {@link #currentFilters}.
+   */
+  private HttpFilters flowFilters() {
+    HttpFilters filters = initialRequestFilters;
+    if (filters == null) {
+      filters = flowOwnerFilters;
+    }
+    return filters != null ? filters : currentFilters;
+  }
+
   @Override
   protected void become(ConnectionState newState) {
     // Report connection status to HttpFilters
-    if (getCurrentState() == DISCONNECTED && newState == CONNECTING) {
+    ConnectionState oldState = getCurrentState();
+    boolean wasConnecting = oldState != null && oldState.isPartOfConnectionFlow();
+    if (oldState == DISCONNECTED && newState == CONNECTING) {
       currentFilters.proxyToServerConnectionStarted();
-    } else if (getCurrentState() == CONNECTING) {
-      if (newState == HANDSHAKING) {
-        currentFilters.proxyToServerConnectionSSLHandshakeStarted();
-      } else if (newState == AWAITING_INITIAL) {
-        currentFilters.proxyToServerConnectionSucceeded(ctx);
-      } else if (newState == DISCONNECTED) {
-        currentFilters.proxyToServerConnectionFailed();
+    } else if (oldState == CONNECTING && newState == HANDSHAKING) {
+      currentFilters.proxyToServerConnectionSSLHandshakeStarted();
+    } else if (wasConnecting && newState == AWAITING_INITIAL) {
+      // The last step of a flow may be CONNECTING, HANDSHAKING, NEGOTIATING_CONNECT or
+      // AWAITING_CONNECT_OK (CONNECT through a chained proxy), so any flow state counts.
+      HttpFilters filters = flowFilters();
+      HttpRequest flowRequest = initialRequest;
+      if (isConnectNegotiation(oldState)
+          || (flowRequest != null && ProxyUtils.isCONNECT(flowRequest))) {
+        // The client may already have been told the tunnel is up (for MITM before the handshake):
+        // a throwing filter must not break the connection.
+        try {
+          filters.proxyToServerConnectionSucceeded(ctx);
+        } catch (Exception e) {
+          LOG.error("Filter failed in proxyToServerConnectionSucceeded", e);
+        }
+      } else {
+        filters.proxyToServerConnectionSucceeded(ctx);
       }
-    } else if (getCurrentState() == HANDSHAKING) {
-      if (newState == AWAITING_INITIAL) {
-        currentFilters.proxyToServerConnectionSucceeded(ctx);
-      } else if (newState == DISCONNECTED) {
-        currentFilters.proxyToServerConnectionFailed();
+    } else if (wasConnecting && newState == DISCONNECTED) {
+      HttpFilters filters = flowFilters();
+      if (isConnectNegotiation(oldState)) {
+        // Teardown must not depend on the filter returning normally.
+        try {
+          filters.proxyToServerConnectionFailed();
+        } catch (Exception e) {
+          LOG.error("Filter failed in proxyToServerConnectionFailed", e);
+        }
+      } else {
+        filters.proxyToServerConnectionFailed();
       }
     } else if (getCurrentState() == AWAITING_CHUNK && newState != AWAITING_CHUNK) {
       if (readingInterimResponse) {
