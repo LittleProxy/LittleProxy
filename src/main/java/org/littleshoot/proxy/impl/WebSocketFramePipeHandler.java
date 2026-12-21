@@ -24,6 +24,9 @@ import org.slf4j.LoggerFactory;
  * replacing the HTTP codec pipeline.
  */
 public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
+  /** The default limit on the bytes held back while the sink finishes its upgrade response. */
+  static final int DEFAULT_MAX_HELD_BYTES = 1024 * 1024;
+
   private static final Logger log = LoggerFactory.getLogger(WebSocketFramePipeHandler.class);
   private final ProxyConnection<?> sink;
   private final HttpFilters filters;
@@ -35,10 +38,14 @@ public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
    */
   private final Future<?> sinkReady;
 
+  /** The most this handler holds back while waiting for {@link #sinkReady}. */
+  private final int maxHeldBytes;
+
   /** Runs when this channel closes, in place of the connection handler this one replaced. */
   private final Runnable onChannelInactive;
 
   private final ArrayDeque<Object> held = new ArrayDeque<>();
+  private int heldBytes;
   private boolean sinkIsReady;
   private boolean sinkFailed;
 
@@ -47,7 +54,7 @@ public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
 
   public WebSocketFramePipeHandler(
       final ProxyConnection<?> sink, final HttpFilters filters, final boolean fromClient) {
-    this(sink, filters, fromClient, null, null);
+    this(sink, filters, fromClient, null, null, DEFAULT_MAX_HELD_BYTES);
   }
 
   /**
@@ -63,6 +70,22 @@ public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
       final boolean fromClient,
       final Future<?> sinkReady,
       final Runnable onChannelInactive) {
+    this(sink, filters, fromClient, sinkReady, onChannelInactive, DEFAULT_MAX_HELD_BYTES);
+  }
+
+  /**
+   * @param maxHeldBytes the most to hold back while waiting for {@code sinkReady}. A peer that
+   *     sends more than that before the sink is ready has the upgrade aborted: what is held is
+   *     released and both connections are closed.
+   */
+  WebSocketFramePipeHandler(
+      final ProxyConnection<?> sink,
+      final HttpFilters filters,
+      final boolean fromClient,
+      final Future<?> sinkReady,
+      final Runnable onChannelInactive,
+      final int maxHeldBytes) {
+    this.maxHeldBytes = maxHeldBytes;
     this.sink = requireNonNull(sink, "sink cannot be null");
     this.filters = filters;
     this.fromClient = fromClient;
@@ -89,9 +112,13 @@ public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
   }
 
   private void sinkSettled(final ChannelHandlerContext ctx, final boolean success) {
+    if (sinkFailed) {
+      return; // the upgrade was aborted already
+    }
     sinkIsReady = true;
     sinkFailed = !success;
     if (success) {
+      heldBytes = 0;
       for (Object msg = held.poll(); msg != null; msg = held.poll()) {
         forward(msg);
       }
@@ -105,6 +132,7 @@ public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
   }
 
   private void releaseHeld() {
+    heldBytes = 0;
     for (Object msg = held.poll(); msg != null; msg = held.poll()) {
       ReferenceCountUtil.release(msg);
     }
@@ -122,8 +150,26 @@ public class WebSocketFramePipeHandler extends ChannelInboundHandlerAdapter {
     } else if (sinkIsReady) {
       forward(msg);
     } else {
-      held.add(msg);
+      hold(ctx, msg);
     }
+  }
+
+  private void hold(final ChannelHandlerContext ctx, final Object msg) {
+    final int size = msg instanceof ByteBuf ? ((ByteBuf) msg).readableBytes() : 0;
+    if (heldBytes + size > maxHeldBytes) {
+      log.warn(
+          "Aborting the WebSocket upgrade: more than {} bytes received before the peer was ready",
+          maxHeldBytes);
+      ReferenceCountUtil.release(msg);
+      // terminal: later input is discarded, and closing this channel disconnects the sink
+      sinkFailed = true;
+      sinkIsReady = true;
+      releaseHeld();
+      ctx.close();
+      return;
+    }
+    heldBytes += size;
+    held.add(msg);
   }
 
   private void forward(final Object msg) {
