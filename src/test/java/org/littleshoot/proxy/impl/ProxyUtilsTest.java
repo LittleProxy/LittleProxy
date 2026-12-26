@@ -8,6 +8,7 @@ import static io.netty.handler.codec.http.HttpVersion.HTTP_1_1;
 import static java.util.Collections.singletonList;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.littleshoot.proxy.impl.ProxyUtils.parseHostAndPort;
+import static org.littleshoot.proxy.impl.ProxyUtils.stripHost;
 
 import io.netty.handler.codec.http.*;
 import java.util.ArrayList;
@@ -21,7 +22,47 @@ import org.junit.jupiter.api.Test;
 public final class ProxyUtilsTest {
 
   @Test
+  public void testParseHostAndPortWithoutPath() {
+    assertThat(parseHostAndPort("http://example.org?lang=vi")).isEqualTo("example.org");
+    assertThat(parseHostAndPort("http://example.org:8080?next=/a")).isEqualTo("example.org:8080");
+    assertThat(parseHostAndPort("https://example.org?lang=vi")).isEqualTo("example.org");
+    assertThat(parseHostAndPort("ws://example.org?lang=vi")).isEqualTo("example.org");
+    assertThat(parseHostAndPort("http://example.org#x")).isEqualTo("example.org");
+    assertThat(parseHostAndPort("http://example.org:8080#/a")).isEqualTo("example.org:8080");
+  }
+
+  @Test
+  public void testParseHostAndPortWithUserInfo() {
+    assertThat(parseHostAndPort("http://user@host/path")).isEqualTo("host");
+    assertThat(parseHostAndPort("http://user:pass@host:8080?x")).isEqualTo("host:8080");
+    assertThat(parseHostAndPort("http://user@[::1]:80/")).isEqualTo("[::1]:80");
+    assertThat(parseHostAndPort("http://a.com/p?m=x@y")).isEqualTo("a.com");
+  }
+
+  @Test
+  public void testStripHostWithoutPath() {
+    assertThat(stripHost("http://example.org?lang=vi")).isEqualTo("/?lang=vi");
+    assertThat(stripHost("http://example.org?next=/a")).isEqualTo("/?next=/a");
+    assertThat(stripHost("https://example.org?lang=vi")).isEqualTo("/?lang=vi");
+    assertThat(stripHost("ws://example.org?lang=vi")).isEqualTo("/?lang=vi");
+    assertThat(stripHost("wss://example.org?lang=vi")).isEqualTo("/?lang=vi");
+    assertThat(stripHost("http://example.org:8080?x")).isEqualTo("/?x");
+    assertThat(stripHost("http://example.org?")).isEqualTo("/?");
+    assertThat(stripHost("http://user@host?x")).isEqualTo("/?x");
+    assertThat(stripHost("http://example.org#x")).isEqualTo("/");
+  }
+
+  @Test
+  public void testStripHost() {
+    assertThat(stripHost("http://a.com")).isEqualTo("/");
+    assertThat(stripHost("http://a.com/p?q=/x")).isEqualTo("/p?q=/x");
+    assertThat(stripHost("/p?q=1")).isEqualTo("/p?q=1");
+  }
+
+  @Test
   public void testParseHostAndPort() {
+    assertThat(parseHostAndPort("/p?q=1")).isEmpty();
+    assertThat(parseHostAndPort("a.com:443")).isEqualTo("a.com:443");
     assertThat(parseHostAndPort("http://www.test.com:80/test")).isEqualTo("www.test.com:80");
     assertThat(parseHostAndPort("https://www.test.com:80/test")).isEqualTo("www.test.com:80");
     assertThat(parseHostAndPort("https://www.test.com:443/test")).isEqualTo("www.test.com:443");

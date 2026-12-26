@@ -73,7 +73,8 @@ public class ProxyUtils {
   private ProxyUtils() {}
 
   /**
-   * Strips the host from a URI string. This will turn "https://host.com/path" into "/path".
+   * Strips the host from a URI string. This will turn "https://host.com/path" into "/path". An
+   * empty path becomes "/" and any query is preserved.
    *
    * @param uri The URI to transform.
    * @return A string with the URI stripped.
@@ -85,11 +86,21 @@ public class ProxyUtils {
       return uri;
     }
     final String noHttpUri = StringUtils.substringAfter(uri, "://");
-    final int slashIndex = noHttpUri.indexOf("/");
-    if (slashIndex == -1) {
-      return "/";
+    final String pathAndQuery = noHttpUri.substring(authorityEnd(noHttpUri));
+    if (pathAndQuery.startsWith("/")) {
+      return pathAndQuery;
     }
-    return noHttpUri.substring(slashIndex);
+    return pathAndQuery.startsWith("?") ? "/" + pathAndQuery : "/";
+  }
+
+  private static int authorityEnd(String uriWithoutScheme) {
+    for (int i = 0; i < uriWithoutScheme.length(); i++) {
+      char c = uriWithoutScheme.charAt(i);
+      if (c == '/' || c == '?' || c == '#') {
+        return i;
+      }
+    }
+    return uriWithoutScheme.length();
   }
 
   /**
@@ -125,7 +136,8 @@ public class ProxyUtils {
   }
 
   /**
-   * Parses the host and port an HTTP request is being sent to.
+   * Parses the host and port an HTTP request is being sent to. Any user info before the host is
+   * left out.
    *
    * @param uri The URI.
    * @return The host and port string.
@@ -143,13 +155,8 @@ public class ProxyUtils {
       // could be either http or https.
       tempUri = StringUtils.substringAfter(uri, "://");
     }
-    final String hostAndPort;
-    if (tempUri.contains("/")) {
-      hostAndPort = tempUri.substring(0, tempUri.indexOf("/"));
-    } else {
-      hostAndPort = tempUri;
-    }
-    return hostAndPort;
+    final String authority = tempUri.substring(0, authorityEnd(tempUri));
+    return authority.substring(authority.lastIndexOf('@') + 1);
   }
 
   public static InetSocketAddress resolveSocketAddress(String address) {
