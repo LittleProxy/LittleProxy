@@ -60,6 +60,15 @@ public final class ProxyUtilsTest {
   }
 
   @Test
+  public void testStripHostWithFragment() {
+    assertThat(stripHost("http://h?a=1#x")).isEqualTo("/?a=1");
+    assertThat(stripHost("http://h/p#x")).isEqualTo("/p");
+    assertThat(stripHost("http://h/p?q=1#x")).isEqualTo("/p?q=1");
+    assertThat(stripHost("http://h?#x")).isEqualTo("/?");
+    assertThat(stripHost("http://h/p%23x")).isEqualTo("/p%23x");
+  }
+
+  @Test
   public void testParseHostAndPort() {
     assertThat(parseHostAndPort("/p?q=1")).isEmpty();
     assertThat(parseHostAndPort("a.com:443")).isEqualTo("a.com:443");

@@ -74,7 +74,7 @@ public class ProxyUtils {
 
   /**
    * Strips the host from a URI string. This will turn "https://host.com/path" into "/path". An
-   * empty path becomes "/" and any query is preserved.
+   * empty path becomes "/", the query is preserved, and the fragment is discarded.
    *
    * @param uri The URI to transform.
    * @return A string with the URI stripped.
@@ -86,7 +86,8 @@ public class ProxyUtils {
       return uri;
     }
     final String noHttpUri = StringUtils.substringAfter(uri, "://");
-    final String pathAndQuery = noHttpUri.substring(authorityEnd(noHttpUri));
+    final String pathAndQuery =
+        StringUtils.substringBefore(noHttpUri.substring(authorityEnd(noHttpUri)), "#");
     if (pathAndQuery.startsWith("/")) {
       return pathAndQuery;
     }
