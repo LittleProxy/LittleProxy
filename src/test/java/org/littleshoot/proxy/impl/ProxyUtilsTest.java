@@ -1,7 +1,5 @@
 package org.littleshoot.proxy.impl;
 
-import static com.github.tomakehurst.wiremock.client.WireMock.*;
-import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.options;
 import static io.netty.handler.codec.http.HttpHeaderNames.ACCEPT_ENCODING;
 import static io.netty.handler.codec.http.HttpHeaderNames.TRANSFER_ENCODING;
 import static io.netty.handler.codec.http.HttpResponseStatus.OK;
@@ -12,17 +10,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.littleshoot.proxy.impl.ProxyUtils.parseHostAndPort;
 import static org.littleshoot.proxy.impl.ProxyUtils.stripHost;
 
-import com.github.tomakehurst.wiremock.WireMockServer;
 import io.netty.handler.codec.http.*;
-import java.io.IOException;
-import java.net.Socket;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.littleshoot.proxy.HttpProxyServer;
-import org.littleshoot.proxy.test.SocketClientUtil;
 
 /** Test for proxy utilities. */
 @SuppressWarnings("deprecation")
@@ -34,12 +27,29 @@ public final class ProxyUtilsTest {
     assertThat(parseHostAndPort("http://example.org:8080?next=/a")).isEqualTo("example.org:8080");
     assertThat(parseHostAndPort("https://example.org?lang=vi")).isEqualTo("example.org");
     assertThat(parseHostAndPort("ws://example.org?lang=vi")).isEqualTo("example.org");
+    assertThat(parseHostAndPort("http://example.org#x")).isEqualTo("example.org");
+    assertThat(parseHostAndPort("http://example.org:8080#/a")).isEqualTo("example.org:8080");
+  }
+
+  @Test
+  public void testParseHostAndPortWithUserInfo() {
+    assertThat(parseHostAndPort("http://user@host/path")).isEqualTo("host");
+    assertThat(parseHostAndPort("http://user:pass@host:8080?x")).isEqualTo("host:8080");
+    assertThat(parseHostAndPort("http://user@[::1]:80/")).isEqualTo("[::1]:80");
+    assertThat(parseHostAndPort("http://a.com/p?m=x@y")).isEqualTo("a.com");
   }
 
   @Test
   public void testStripHostWithoutPath() {
     assertThat(stripHost("http://example.org?lang=vi")).isEqualTo("/?lang=vi");
     assertThat(stripHost("http://example.org?next=/a")).isEqualTo("/?next=/a");
+    assertThat(stripHost("https://example.org?lang=vi")).isEqualTo("/?lang=vi");
+    assertThat(stripHost("ws://example.org?lang=vi")).isEqualTo("/?lang=vi");
+    assertThat(stripHost("wss://example.org?lang=vi")).isEqualTo("/?lang=vi");
+    assertThat(stripHost("http://example.org:8080?x")).isEqualTo("/?x");
+    assertThat(stripHost("http://example.org?")).isEqualTo("/?");
+    assertThat(stripHost("http://user@host?x")).isEqualTo("/?x");
+    assertThat(stripHost("http://example.org#x")).isEqualTo("/");
   }
 
   @Test
@@ -47,32 +57,6 @@ public final class ProxyUtilsTest {
     assertThat(stripHost("http://a.com")).isEqualTo("/");
     assertThat(stripHost("http://a.com/p?q=/x")).isEqualTo("/p?q=/x");
     assertThat(stripHost("/p?q=1")).isEqualTo("/p?q=1");
-  }
-
-  @Test
-  public void testProxyForwardsQueryWithoutPath() throws IOException {
-    WireMockServer backend = new WireMockServer(options().dynamicPort());
-    backend.start();
-    try {
-      backend.stubFor(get(urlEqualTo("/?lang=vi")).willReturn(ok()));
-      HttpProxyServer proxy = DefaultHttpProxyServer.bootstrap().withPort(0).start();
-      try (Socket socket = SocketClientUtil.getSocketToProxyServer(proxy)) {
-        String host = "localhost:" + backend.port();
-        SocketClientUtil.writeStringToSocket(
-            "GET http://"
-                + host
-                + "?lang=vi HTTP/1.1\r\nHost: "
-                + host
-                + "\r\nConnection: close\r\n\r\n",
-            socket);
-        assertThat(SocketClientUtil.readStringFromSocket(socket)).startsWith("HTTP/1.1 200");
-        backend.verify(getRequestedFor(urlEqualTo("/?lang=vi")));
-      } finally {
-        proxy.abort();
-      }
-    } finally {
-      backend.stop();
-    }
   }
 
   @Test

@@ -87,13 +87,16 @@ public class ProxyUtils {
     }
     final String noHttpUri = StringUtils.substringAfter(uri, "://");
     final String pathAndQuery = noHttpUri.substring(authorityEnd(noHttpUri));
-    return pathAndQuery.startsWith("/") ? pathAndQuery : "/" + pathAndQuery;
+    if (pathAndQuery.startsWith("/")) {
+      return pathAndQuery;
+    }
+    return pathAndQuery.startsWith("?") ? "/" + pathAndQuery : "/";
   }
 
   private static int authorityEnd(String uriWithoutScheme) {
     for (int i = 0; i < uriWithoutScheme.length(); i++) {
       char c = uriWithoutScheme.charAt(i);
-      if (c == '/' || c == '?') {
+      if (c == '/' || c == '?' || c == '#') {
         return i;
       }
     }
@@ -133,7 +136,8 @@ public class ProxyUtils {
   }
 
   /**
-   * Parses the host and port an HTTP request is being sent to.
+   * Parses the host and port an HTTP request is being sent to. Any user info before the host is
+   * left out.
    *
    * @param uri The URI.
    * @return The host and port string.
@@ -151,7 +155,8 @@ public class ProxyUtils {
       // could be either http or https.
       tempUri = StringUtils.substringAfter(uri, "://");
     }
-    return tempUri.substring(0, authorityEnd(tempUri));
+    final String authority = tempUri.substring(0, authorityEnd(tempUri));
+    return authority.substring(authority.lastIndexOf('@') + 1);
   }
 
   public static InetSocketAddress resolveSocketAddress(String address) {
