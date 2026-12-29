@@ -7,7 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.IOException;
-import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import org.junit.jupiter.api.AfterEach;
@@ -116,8 +115,8 @@ class LauncherTest {
 
     launcher.start(new String[] {"--config", config});
 
-    assertThat(listenAddress().getAddress().isLoopbackAddress()).isTrue();
-    assertThat(listenAddress().getPort()).isNotEqualTo(Launcher.DEFAULT_PORT);
+    assertThat(launcher.getListenAddress().getAddress().isLoopbackAddress()).isTrue();
+    assertThat(launcher.getListenAddress().getPort()).isNotEqualTo(Launcher.DEFAULT_PORT);
   }
 
   @Test
@@ -126,7 +125,7 @@ class LauncherTest {
 
     launcher.start(new String[] {"--config", config});
 
-    assertThat(listenAddress().getPort()).isNotEqualTo(Launcher.DEFAULT_PORT);
+    assertThat(launcher.getListenAddress().getPort()).isNotEqualTo(Launcher.DEFAULT_PORT);
   }
 
   @Test
@@ -135,11 +134,7 @@ class LauncherTest {
 
     launcher.start(new String[] {"--config", config, "--port", "0"});
 
-    assertThat(listenAddress().getPort()).isNotEqualTo(Launcher.DEFAULT_PORT);
-  }
-
-  private InetSocketAddress listenAddress() {
-    return launcher.httpProxyServer.getListenAddress();
+    assertThat(launcher.getListenAddress().getPort()).isNotEqualTo(Launcher.DEFAULT_PORT);
   }
 
   private static String writeConfig(Path dir, String... lines) throws IOException {

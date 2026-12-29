@@ -89,7 +89,7 @@ public class Launcher {
   public static final int DELAY_IN_SECONDS_BETWEEN_RELOAD = 15;
   private static final String DEFAULT_JKS_KEYSTORE_PATH = "littleproxy_keystore.jks";
 
-  @Nullable volatile HttpProxyServer httpProxyServer;
+  @Nullable private volatile HttpProxyServer httpProxyServer;
 
   /**
    * Starts the proxy from the command line.
@@ -337,6 +337,12 @@ public class Launcher {
 
   public boolean isRunning() {
     return httpProxyServer != null;
+  }
+
+  /** Returns the address the proxy is listening on, or null if it is not running. */
+  @Nullable InetSocketAddress getListenAddress() {
+    HttpProxyServer server = httpProxyServer;
+    return server == null ? null : server.getListenAddress();
   }
 
   public void stop() {
