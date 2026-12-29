@@ -11,15 +11,44 @@ import static org.littleshoot.proxy.impl.ProxyUtils.parseHostAndPort;
 import static org.littleshoot.proxy.impl.ProxyUtils.stripHost;
 
 import io.netty.handler.codec.http.*;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Test for proxy utilities. */
 @SuppressWarnings("deprecation")
 public final class ProxyUtilsTest {
+
+  @ParameterizedTest
+  @CsvSource({
+    "[::1]:8080, ::1, 8080",
+    "[2001:db8::1]:3128, 2001:db8::1, 3128",
+    "127.0.0.1:8080, 127.0.0.1, 8080",
+    "0.0.0.0:0, 0.0.0.0, 0",
+    "localhost:8080, localhost, 8080",
+    ":8080, '', 8080"
+  })
+  void testResolveSocketAddress(String address, String host, int port) throws UnknownHostException {
+    InetSocketAddress resolved = ProxyUtils.resolveSocketAddress(address);
+    assertThat(resolved.getAddress()).isEqualTo(InetAddress.getByName(host));
+    assertThat(resolved.getPort()).isEqualTo(port);
+  }
+
+  @ParameterizedTest
+  @NullAndEmptySource
+  @ValueSource(strings = "   ")
+  void testResolveBlankSocketAddress(String address) {
+    assertThat(ProxyUtils.resolveSocketAddress(address)).isNull();
+  }
 
   @Test
   public void testParseHostAndPortWithoutPath() {

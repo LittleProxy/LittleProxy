@@ -2,6 +2,7 @@ package org.littleshoot.proxy.impl;
 
 import static java.util.stream.Collectors.toList;
 
+import com.google.common.net.HostAndPort;
 import com.google.errorprone.annotations.CheckReturnValue;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -164,16 +165,8 @@ public class ProxyUtils {
     if (Strings.isBlank(address)) {
       return null;
     }
-    String[] parts = address.split(":");
-    String host = parts[0];
-    int port = Integer.parseInt(parts[1]);
-
-    // remove hooks for IPv6
-    if (host.startsWith("[") && host.endsWith("]")) {
-      host = host.substring(1, host.length() - 1);
-    }
-
-    return new InetSocketAddress(host, port);
+    HostAndPort hostAndPort = HostAndPort.fromString(address);
+    return new InetSocketAddress(hostAndPort.getHost(), hostAndPort.getPort());
   }
 
   /**
