@@ -89,7 +89,7 @@ public class Launcher {
   public static final int DELAY_IN_SECONDS_BETWEEN_RELOAD = 15;
   private static final String DEFAULT_JKS_KEYSTORE_PATH = "littleproxy_keystore.jks";
 
-  @Nullable private volatile HttpProxyServer httpProxyServer;
+  @Nullable volatile HttpProxyServer httpProxyServer;
 
   /**
    * Starts the proxy from the command line.
@@ -125,20 +125,20 @@ public class Launcher {
       bootstrap = bootstrap();
     }
 
-    int port;
+    // Without --port, keep the address/port from the config file (or the bootstrap's default port):
+    // withPort() would discard a configured address.
     if (cmd.hasOption(OPTION_PORT)) {
       final String val = cmd.getOptionValue(OPTION_PORT);
+      final int port;
       try {
         port = Integer.parseInt(val);
       } catch (final NumberFormatException e) {
         printHelp(options, "Unexpected port " + val);
         return;
       }
-    } else {
-      port = DEFAULT_PORT;
+      LOG.info("Using port: '{}'", port);
+      bootstrap.withPort(port);
     }
-    bootstrap.withPort(port);
-    LOG.info("About to start server on port: '{}'", port);
 
     if (cmd.hasOption(OPTION_NIC)) {
       final String val = cmd.getOptionValue(OPTION_NIC);

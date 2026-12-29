@@ -6,9 +6,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /** Unit tests for the Launcher class, specifically testing the start method. */
 class LauncherTest {
@@ -103,6 +108,43 @@ class LauncherTest {
 
     // When/Then - should not throw exception
     assertDoesNotThrow(() -> launcher.start(args));
+  }
+
+  @Test
+  void usesAddressFromConfigFile(@TempDir Path dir) throws IOException {
+    String config = writeConfig(dir, "address=127.0.0.1:0", "allow_local_only=false");
+
+    launcher.start(new String[] {"--config", config});
+
+    assertThat(listenAddress().getAddress().isLoopbackAddress()).isTrue();
+    assertThat(listenAddress().getPort()).isNotEqualTo(Launcher.DEFAULT_PORT);
+  }
+
+  @Test
+  void usesPortFromConfigFile(@TempDir Path dir) throws IOException {
+    String config = writeConfig(dir, "port=0");
+
+    launcher.start(new String[] {"--config", config});
+
+    assertThat(listenAddress().getPort()).isNotEqualTo(Launcher.DEFAULT_PORT);
+  }
+
+  @Test
+  void portOptionOverridesAddressFromConfigFile(@TempDir Path dir) throws IOException {
+    String config = writeConfig(dir, "address=127.0.0.1:" + Launcher.DEFAULT_PORT);
+
+    launcher.start(new String[] {"--config", config, "--port", "0"});
+
+    assertThat(listenAddress().getPort()).isNotEqualTo(Launcher.DEFAULT_PORT);
+  }
+
+  private InetSocketAddress listenAddress() {
+    return launcher.httpProxyServer.getListenAddress();
+  }
+
+  private static String writeConfig(Path dir, String... lines) throws IOException {
+    String content = "idle_connection_timeout=50\n" + String.join("\n", lines);
+    return Files.writeString(dir.resolve("littleproxy.properties"), content).toString();
   }
 
   @Test
