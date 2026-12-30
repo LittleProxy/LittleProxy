@@ -1,6 +1,12 @@
 # Release Notes
 
-- 2.13.0 (unreleased, https://github.com/LittleProxy/LittleProxy/milestone/57?closed=1)
+- 2.13.1 (30.12.2026, https://github.com/LittleProxy/LittleProxy/milestone/58?closed=1)
+  - Keep the query of absolute URIs that have no path (#894) by Vu Tien Trinh
+  - Accept IPv6 addresses in the address option (#896) by Vu Tien Trinh
+  - Respect address and port from the config file in Launcher (#897)
+  - Fix false 502 for the request that follows a 504 Gateway Timeout (#898)
+
+- 2.13.0 (21.12.2026, https://github.com/LittleProxy/LittleProxy/milestone/57?closed=1)
   - report `HttpFilters#proxyToServerConnectionSucceeded()` and `proxyToServerConnectionFailed()` for `CONNECT` requests too (direct tunnels and `CONNECT` through a chained proxy), always to the filters of the request that started the connection. Behaviour change: filters on `CONNECT` requests now receive these callbacks, which they never did before, and a filter that aborts the `CONNECT` handshake by returning `null` from `serverToProxyResponse()` is now reported as a failure. An exception thrown by these callbacks during `CONNECT` negotiation is logged and ignored instead of closing the connection (#814) (#890)
   - add connection `id`, `side` (`client`/`upstream`) and the target `host[:port]` to core connection log messages; credentials, paths and queries are never logged (#814) (#890)
   - add `ProxyAuthenticator#authenticate(String, String, HttpRequest)` (default method, delegates to the two-argument one) so that authenticators can decide based on the request, e.g. target host or headers; a rejection results in `407` (#888)
