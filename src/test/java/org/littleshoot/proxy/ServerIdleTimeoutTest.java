@@ -79,7 +79,10 @@ final class ServerIdleTimeoutTest {
     try (Socket client = SocketClientUtil.getSocketToProxyServer(proxyServer)) {
       client.setSoTimeout(10_000); // the idle timeout, plus the delay in slowDisconnect
       SocketClientUtil.writeStringToSocket(getRequest("/slow"), client);
-      assertThat(readResponse(client, "Gateway Timeout")).startsWith("HTTP/1.1 504 ");
+      // nothing after the body: the timed-out request must not be answered twice
+      assertThat(readResponse(client, "Gateway Timeout"))
+          .startsWith("HTTP/1.1 504 ")
+          .endsWith("Gateway Timeout");
 
       SocketClientUtil.writeStringToSocket(getRequest("/fast"), client);
       assertThat(readResponse(client, "fast")).startsWith("HTTP/1.1 200 ");
