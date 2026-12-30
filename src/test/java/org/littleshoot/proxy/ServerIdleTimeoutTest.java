@@ -17,12 +17,14 @@ import java.net.Socket;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.littleshoot.proxy.impl.DefaultHttpProxyServer;
 import org.littleshoot.proxy.test.SocketClientUtil;
 
 /** What the client gets when the server doesn't answer a request within the idle timeout. */
+@Tag("slow-test")
 @Timeout(30)
 final class ServerIdleTimeoutTest {
 
@@ -77,10 +79,10 @@ final class ServerIdleTimeoutTest {
     try (Socket client = SocketClientUtil.getSocketToProxyServer(proxyServer)) {
       client.setSoTimeout(10_000); // the idle timeout, plus the delay in slowDisconnect
       SocketClientUtil.writeStringToSocket(getRequest("/slow"), client);
-      assertThat(SocketClientUtil.readStringFromSocket(client)).startsWith("HTTP/1.1 504 ");
+      assertThat(readResponse(client, "Gateway Timeout")).startsWith("HTTP/1.1 504 ");
 
       SocketClientUtil.writeStringToSocket(getRequest("/fast"), client);
-      assertThat(SocketClientUtil.readStringFromSocket(client)).startsWith("HTTP/1.1 200 ");
+      assertThat(readResponse(client, "fast")).startsWith("HTTP/1.1 200 ");
     }
   }
 
@@ -130,6 +132,20 @@ final class ServerIdleTimeoutTest {
 
       assertThat(timedOut.await(10, SECONDS)).isTrue();
     }
+  }
+
+  /**
+   * Reads a response up to and including its body: it may arrive in several parts, and what is left
+   * of it must not be taken for the start of the next response.
+   */
+  private static String readResponse(Socket client, String body) throws IOException {
+    StringBuilder response = new StringBuilder();
+    int headersEnd;
+    do {
+      response.append(SocketClientUtil.readStringFromSocket(client));
+      headersEnd = response.indexOf("\r\n\r\n");
+    } while (headersEnd < 0 || response.indexOf(body, headersEnd) < 0);
+    return response.toString();
   }
 
   private String getRequest(String path) {
