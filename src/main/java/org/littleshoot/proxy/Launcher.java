@@ -125,20 +125,20 @@ public class Launcher {
       bootstrap = bootstrap();
     }
 
-    int port;
+    // Without --port, keep the address/port from the config file (or the bootstrap's default port):
+    // withPort() would discard a configured address.
     if (cmd.hasOption(OPTION_PORT)) {
       final String val = cmd.getOptionValue(OPTION_PORT);
+      final int port;
       try {
         port = Integer.parseInt(val);
       } catch (final NumberFormatException e) {
         printHelp(options, "Unexpected port " + val);
         return;
       }
-    } else {
-      port = DEFAULT_PORT;
+      LOG.info("Using port: '{}'", port);
+      bootstrap.withPort(port);
     }
-    bootstrap.withPort(port);
-    LOG.info("About to start server on port: '{}'", port);
 
     if (cmd.hasOption(OPTION_NIC)) {
       final String val = cmd.getOptionValue(OPTION_NIC);
@@ -337,6 +337,12 @@ public class Launcher {
 
   public boolean isRunning() {
     return httpProxyServer != null;
+  }
+
+  /** Returns the address the proxy is listening on, or null if it is not running. */
+  @Nullable InetSocketAddress getListenAddress() {
+    HttpProxyServer server = httpProxyServer;
+    return server == null ? null : server.getListenAddress();
   }
 
   public void stop() {
