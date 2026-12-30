@@ -246,14 +246,41 @@ final class ProxyToServerConnectionTest {
   }
 
   @Test
-  @DisplayName("an idle timeout on an established connection notifies the client")
-  void timedOutWhenNotConnectingNotifiesClient() throws Exception {
+  @DisplayName("an idle timeout notifies the client once, after the connection has closed")
+  void idleTimeoutWhileAwaitingResponseNotifiesClientOnceClosed() throws Exception {
     ProxyToServerConnection connection = createConnection();
+    EmbeddedChannel channel = new EmbeddedChannel();
+    connection.channel = channel;
     connection.become(ConnectionState.AWAITING_INITIAL);
+    connection.doWrite(
+        new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/"), filters);
 
     connection.timedOut();
 
+    assertThat(channel.isOpen()).isFalse();
+    verify(clientConnection, never()).timedOut(connection);
+
+    connection.disconnected();
+
     verify(clientConnection).timedOut(connection);
+    verify(clientConnection, never()).serverClosedBeforeResponseCompleted(connection, false);
+    channel.finishAndReleaseAll();
+  }
+
+  @Test
+  @DisplayName("an idle timeout without a pending request does not answer the client")
+  void idleTimeoutWithoutPendingRequestDoesNotAnswerClient() throws Exception {
+    ProxyToServerConnection connection = createConnection();
+    EmbeddedChannel channel = new EmbeddedChannel();
+    connection.channel = channel;
+    connection.become(ConnectionState.AWAITING_INITIAL);
+
+    connection.timedOut();
+    connection.disconnected();
+
+    assertThat(channel.isOpen()).isFalse();
+    verify(clientConnection, never()).timedOut(connection);
+    channel.finishAndReleaseAll();
   }
 
   @Test

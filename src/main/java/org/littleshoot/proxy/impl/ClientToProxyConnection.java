@@ -953,8 +953,8 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
       disconnect();
       return;
     }
-    // currentRequest is cleared once any response reaches the client (e.g. a 504 after an idle
-    // timeout); if it is gone, the client is not waiting for anything any more.
+    // currentRequest is cleared once any response reaches the client; if it is gone, the client is
+    // not waiting for anything any more.
     HttpRequest request = currentRequest.get();
     if (request == null) {
       return;
@@ -966,9 +966,9 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
   }
 
   /**
-   * Called when the idle timeout fired on {@code serverConnection}. Answers 504 if this client is
-   * waiting for its response. Runs on the client's event loop, see {@link
-   * #onClientEventLoop(Runnable)}.
+   * Called when {@code serverConnection} was closed because its idle timeout fired before the
+   * server started responding. Answers 504 if this client is waiting for its response. Runs on the
+   * client's event loop, see {@link #onClientEventLoop(Runnable)}.
    */
   void timedOut(ProxyToServerConnection serverConnection) {
     onClientEventLoop(() -> answerServerTimeout(serverConnection));
@@ -1146,8 +1146,7 @@ public class ClientToProxyConnection extends ProxyConnection<HttpRequest> {
    * event loop, clearing the request and writing the response happen in one step, and the response
    * write counts as activity for the idle timeout.
    *
-   * <p>Calls made from one thread run in the order they were made, so a 504 for a server idle
-   * timeout is handled before the server's close that follows it.
+   * <p>Calls made from one thread run in the order they were made.
    */
   private void onClientEventLoop(Runnable task) {
     Channel ch = channel;
