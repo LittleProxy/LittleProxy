@@ -334,6 +334,13 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
   @Nullable private volatile HttpResponse currentHttpResponse;
 
   /**
+   * Whether this connection is being closed because the server didn't answer a request within the
+   * idle timeout. {@link #disconnected()} then answers 504 instead of 502. Only accessed on this
+   * connection's event loop.
+   */
+  private boolean closingAfterResponseTimeout;
+
+  /**
    * For pooled connections, tracks the client connection that made the current request. This is set
    * before writing a request and cleared after the response is complete.
    */
@@ -1238,9 +1245,19 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
                   + getCurrentState()));
       return;
     }
-    super.timedOut();
     recordConnectionTimedOut();
-    getClientConnection().timedOut(this);
+    Channel ch = channel;
+    if (currentHttpRequest == null || ch == null) {
+      super.timedOut();
+      return;
+    }
+    // disconnected() tells the client. Not here: a client that gets the 504 may send its next
+    // request at once, and that request must not be written to this closing connection, nor be
+    // answered with a 502 for its close.
+    closingAfterResponseTimeout = true;
+    // Unlike disconnect(), don't wait for pending writes: if the server has stopped reading, they
+    // never finish, and the client would never get its 504.
+    ch.close();
   }
 
   @Override
@@ -1253,6 +1270,8 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
     // response. Capture who is waiting for that response before super.disconnected() clears it.
     boolean responseIncomplete = !wasConnecting && currentHttpRequest != null;
     boolean responseStarted = is(AWAITING_CHUNK);
+    boolean responseTimedOut = closingAfterResponseTimeout;
+    closingAfterResponseTimeout = false;
     ClientToProxyConnection waitingClient = getClientConnection();
     // None of the requests still waiting will be answered on this channel; a non-pooled connection
     // can reconnect and must not pair the next channel's responses with them.
@@ -1275,8 +1294,14 @@ public class ProxyToServerConnection extends ProxyConnection<HttpResponse> {
       }
     }
     if (responseIncomplete && waitingClient != null) {
-      // Before serverDisconnected(): for MITM it closes the client, and the 502 must go out first.
-      waitingClient.serverClosedBeforeResponseCompleted(this, responseStarted);
+      // Before serverDisconnected(): for MITM it closes the client, and the 502 or 504 must go out
+      // first. Report either the timeout or the close, never both: the second report could hit the
+      // client's next request.
+      if (responseTimedOut && !responseStarted) {
+        waitingClient.timedOut(this);
+      } else {
+        waitingClient.serverClosedBeforeResponseCompleted(this, responseStarted);
+      }
     }
     // While connecting, the connection flow reports the failure to the client below (retry or
     // 502), and serverConnectionSucceeded() never ran, so there is no connected server to count
